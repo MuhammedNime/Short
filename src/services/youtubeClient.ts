@@ -346,7 +346,7 @@ export async function completeApkWebLoginFromBrowser(): Promise<{
     channel: res.channel,
   });
   return {
-    deepLinkUrl: `com.quizpro.reelsstudio1://youtube-auth#payload=${payload}`,
+    deepLinkUrl: `com.quizpro.shortstudio2://youtube-auth#payload=${payload}`,
     email: res.email,
     channel: res.channel,
   };
@@ -359,7 +359,7 @@ async function connectViaNativeExternalBrowser(): Promise<{
 }> {
   registerPersistentAndroidDeepLinkHandler();
   const res = await fetch(
-    `${BUILD_API_BASE}/api/youtube/auth-url?appRedirect=${encodeURIComponent('com.quizpro.reelsstudio1://youtube-auth')}`
+    `${BUILD_API_BASE}/api/youtube/auth-url?appRedirect=${encodeURIComponent('com.quizpro.shortstudio2://youtube-auth')}`
   );
   const data = (await res.json()) as { url?: string; error?: string };
   if (!res.ok || !data.url) {

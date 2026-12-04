@@ -67,7 +67,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
-          key: android-debug-keystore-${{ github.repository_id }}-v1
+          key: android-debug-keystore-${{ github.repository_id }}-v2
 
       - name: Initialize & configure Capacitor Android project
         run: |
@@ -80,24 +80,26 @@ jobs:
             const fs = require("fs");
             const c = fs.readFileSync("capacitor.config.ts", "utf8");
             const m = c.match(/appId:\s*[\x27"]([^\x27"]+)[\x27"]/);
-            console.log(m ? m[1] : "com.quizpro.reelsstudio1");
+            console.log(m ? m[1] : "com.quizpro.shortstudio2");
           ')
           APP_PKG_PATH=$(echo "$APP_ID" | tr "." "/")
+          rm -rf android/app/src/main/java/com/getcapacitor
           mkdir -p "android/app/src/main/java/$APP_PKG_PATH"
-          sed "s/^package com\.quizpro\.reelsstudio1;/package ${APP_ID};/" android-native/MainActivity.java > "android/app/src/main/java/$APP_PKG_PATH/MainActivity.java"
-          sed "s/^package com\.quizpro\.reelsstudio1;/package ${APP_ID};/" android-native/BackgroundWorkService.java > "android/app/src/main/java/$APP_PKG_PATH/BackgroundWorkService.java"
+          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" android-native/MainActivity.java > "android/app/src/main/java/$APP_PKG_PATH/MainActivity.java"
+          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" android-native/BackgroundWorkService.java > "android/app/src/main/java/$APP_PKG_PATH/BackgroundWorkService.java"
           mkdir -p android/app/src/main/res/xml
           cp android-native/file_paths.xml android/app/src/main/res/xml/file_paths.xml
 
           APP_ID="$APP_ID" RUN_NUM="${{ github.run_number }}" node -e '
             const fs = require("fs");
-            const appId = process.env.APP_ID || "com.quizpro.reelsstudio1";
+            const appId = process.env.APP_ID || "com.quizpro.shortstudio2";
             const runNum = parseInt(process.env.RUN_NUM || "1", 10) || 1;
             const versionCode = 1000 + runNum;
 
-            // 1. Patch AndroidManifest.xml with required permissions, optional hardware features, BackgroundWorkService, and unique deep-link scheme
+            // 1. Patch AndroidManifest.xml with required permissions, optional hardware features, BackgroundWorkService, clean backup, and unique deep-link scheme
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
             let m = fs.readFileSync(manifestPath, "utf8");
+            m = m.replace(/android:allowBackup="true"/g, "android:allowBackup=\"false\"");
             if (!m.includes("android:usesCleartextTraffic")) {
               m = m.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
             }
@@ -143,7 +145,7 @@ jobs:
               fs.writeFileSync(varsPath, v);
             }
 
-            // 3. Patch app/build.gradle with explicit appId, universal ABI, monotonic versionCode, and v1+v2 signingConfigs
+            // 3. Patch app/build.gradle with explicit appId, universal ABI, monotonic versionCode, and v1+v2+v3 signingConfigs
             const gradlePath = "android/app/build.gradle";
             let g = fs.readFileSync(gradlePath, "utf8");
             g = g.replace(/namespace\s*=?\s*"[^"]*"/, `namespace = "${appId}"`);
@@ -159,7 +161,7 @@ jobs:
             }
 
             if (!g.includes("signingConfigs")) {
-              const signingBlock = `    signingConfigs {\n        debug {\n            enableV1Signing = true\n            enableV2Signing = true\n        }\n        release {\n            enableV1Signing = true\n            enableV2Signing = true\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n                keyAlias System.getenv("ANDROID_KEY_ALIAS")\n                keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n            }\n        }\n    }\n    buildTypes {`;
+              const signingBlock = `    signingConfigs {\n        debug {\n            enableV1Signing = true\n            enableV2Signing = true\n            enableV3Signing = true\n        }\n        release {\n            enableV1Signing = true\n            enableV2Signing = true\n            enableV3Signing = true\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n                keyAlias System.getenv("ANDROID_KEY_ALIAS")\n                keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n            }\n        }\n    }\n    buildTypes {`;
               g = g.replace("    buildTypes {", signingBlock);
               g = g.replace(
                 /buildTypes\s*\{\s*release\s*\{/,
