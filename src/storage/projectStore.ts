@@ -13,6 +13,11 @@ import {
   QuestionSlide,
   QuizProject,
   SlideType,
+  StoryCharacterProfile,
+  StoryCinemaSettings,
+  StoryDialogueLine,
+  StoryScene,
+  StudioMode,
   TemplateSettings,
   VideoAspectRatio,
   applyCustomTemplateSettings,
@@ -21,6 +26,11 @@ import {
   createUniqueId,
   inferProjectWorkspaceType,
 } from '../types/quiz';
+import {
+  DEFAULT_STORY_CINEMA_SETTINGS,
+  createDefaultStoryCharacters,
+  createDefaultStoryScenes,
+} from '../data/storyAssets';
 
 const DB_NAME = 'quizpro_reels_studio_db';
 const DB_VERSION = 1;
@@ -101,6 +111,7 @@ export function deepCloneProject(
 export interface ProjectSummary {
   id: string;
   name: string;
+  studioMode?: StudioMode;
   workspaceType?: ProjectWorkspaceType;
   primarySlideType?: SlideType;
   slideCount: number;
@@ -494,11 +505,50 @@ export async function offloadProjectMediaBlobs(project: QuizProject): Promise<Qu
     })
   );
 
+  const storyCharsCopy = Array.isArray(project.storyCharacters)
+    ? await Promise.all(
+        project.storyCharacters.map(async (c) => ({
+          ...c,
+          avatarUrl: (await offloadDataUrl(c.avatarUrl)) || c.avatarUrl,
+        }))
+      )
+    : undefined;
+
+  const storyScenesCopy = Array.isArray(project.storyScenes)
+    ? await Promise.all(
+        project.storyScenes.map(async (sc) => {
+          const nextSc = { ...sc };
+          if (nextSc.customLocationUrl) {
+            nextSc.customLocationUrl = await offloadDataUrl(nextSc.customLocationUrl);
+          }
+          if (Array.isArray(nextSc.lines)) {
+            nextSc.lines = await Promise.all(
+              nextSc.lines.map(async (line) =>
+                line.voiceClip?.dataUrl
+                  ? {
+                      ...line,
+                      voiceClip: {
+                        ...line.voiceClip,
+                        dataUrl:
+                          (await offloadDataUrl(line.voiceClip.dataUrl)) || line.voiceClip.dataUrl,
+                      },
+                    }
+                  : line
+              )
+            );
+          }
+          return nextSc;
+        })
+      )
+    : undefined;
+
   return {
     ...project,
     template: tpl,
     audio: audioCopy,
     slides: slidesCopy,
+    storyCharacters: storyCharsCopy,
+    storyScenes: storyScenesCopy,
   };
 }
 
@@ -602,11 +652,46 @@ export async function hydrateProjectMedia(project: QuizProject): Promise<QuizPro
     })
   );
 
+  const storyCharsCopy = Array.isArray(project.storyCharacters)
+    ? await Promise.all(
+        project.storyCharacters.map(async (c) => ({
+          ...c,
+          avatarUrl: (await hydrateDataUrl(c.avatarUrl, cache)) || c.avatarUrl,
+        }))
+      )
+    : undefined;
+
+  const storyScenesCopy = Array.isArray(project.storyScenes)
+    ? await Promise.all(
+        project.storyScenes.map(async (sc) => {
+          const nextSc = { ...sc };
+          if (nextSc.customLocationUrl) {
+            nextSc.customLocationUrl = await hydrateDataUrl(nextSc.customLocationUrl, cache);
+          }
+          if (Array.isArray(nextSc.lines)) {
+            nextSc.lines = await Promise.all(
+              nextSc.lines.map(async (line) => {
+                if (!line.voiceClip?.dataUrl) return line;
+                const resolved = await hydrateDataUrl(line.voiceClip.dataUrl, cache);
+                return {
+                  ...line,
+                  voiceClip: resolved ? { ...line.voiceClip, dataUrl: resolved } : undefined,
+                };
+              })
+            );
+          }
+          return nextSc;
+        })
+      )
+    : undefined;
+
   return {
     ...project,
     template: tpl,
     audio: audioCopy,
     slides: slidesCopy,
+    storyCharacters: storyCharsCopy,
+    storyScenes: storyScenesCopy,
   };
 }
 
@@ -1062,13 +1147,148 @@ function sanitizeNumber(val: unknown, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function sanitizeStoryCharacter(
+  raw: Partial<StoryCharacterProfile> | null | undefined,
+  idx: number
+): StoryCharacterProfile {
+  const defaults = createDefaultStoryCharacters();
+  const fb = defaults[idx % defaults.length];
+  const validVoice =
+    raw?.voiceName === 'Kore' ||
+    raw?.voiceName === 'Puck' ||
+    raw?.voiceName === 'Charon' ||
+    raw?.voiceName === 'Fenrir' ||
+    raw?.voiceName === 'Zephyr'
+      ? raw.voiceName
+      : fb.voiceName;
+  return {
+    id: typeof raw?.id === 'string' && raw.id ? raw.id : `char-${Date.now()}-${idx}`,
+    name: typeof raw?.name === 'string' && raw.name.trim() ? raw.name : fb.name,
+    roleTitle: typeof raw?.roleTitle === 'string' ? raw.roleTitle : fb.roleTitle,
+    avatarUrl: typeof raw?.avatarUrl === 'string' && raw.avatarUrl ? raw.avatarUrl : fb.avatarUrl,
+    voiceName: validVoice,
+    accentColor: typeof raw?.accentColor === 'string' && raw.accentColor ? raw.accentColor : fb.accentColor,
+  };
+}
+
+function sanitizeStoryLine(
+  raw: Partial<StoryDialogueLine> | null | undefined,
+  idx: number
+): StoryDialogueLine {
+  const pos =
+    raw?.position === 'left' || raw?.position === 'center' ? raw.position : 'right';
+  const expr =
+    raw?.expression === 'happy' ||
+    raw?.expression === 'serious' ||
+    raw?.expression === 'surprised'
+      ? raw.expression
+      : 'calm';
+  return {
+    id: typeof raw?.id === 'string' && raw.id ? raw.id : `line-${Date.now()}-${idx}`,
+    speakerId: typeof raw?.speakerId === 'string' && raw.speakerId ? raw.speakerId : 'wise_narrator',
+    position: pos,
+    expression: expr,
+    text: typeof raw?.text === 'string' ? raw.text : '',
+    durationSec:
+      typeof raw?.durationSec === 'number' && Number.isFinite(raw.durationSec)
+        ? Math.max(0.8, Math.min(20, raw.durationSec))
+        : undefined,
+    voiceClip: raw?.voiceClip?.dataUrl ? raw.voiceClip : undefined,
+  };
+}
+
+function sanitizeStoryScene(
+  raw: Partial<StoryScene> | null | undefined,
+  idx: number
+): StoryScene {
+  const cam =
+    raw?.cameraMotion === 'zoomOut' ||
+    raw?.cameraMotion === 'panLeft' ||
+    raw?.cameraMotion === 'panRight' ||
+    raw?.cameraMotion === 'breathing'
+      ? raw.cameraMotion
+      : 'zoomIn';
+  const atmo =
+    raw?.atmosphere === 'goldenDust' ||
+    raw?.atmosphere === 'starlight' ||
+    raw?.atmosphere === 'lanternGlow' ||
+    raw?.atmosphere === 'rain'
+      ? raw.atmosphere
+      : 'none';
+  const lines =
+    Array.isArray(raw?.lines) && raw.lines.length > 0
+      ? raw.lines.map((l, li) => sanitizeStoryLine(l, li))
+      : [sanitizeStoryLine({ speakerId: 'wise_narrator', text: 'مشهد قصصي جديد...' }, 0)];
+  const characterIds = Array.isArray(raw?.characterIds)
+    ? raw.characterIds.filter((c): c is string => typeof c === 'string' && Boolean(c)).slice(0, 3)
+    : ['honest_merchant', 'elder_scholar'];
+  return {
+    id: typeof raw?.id === 'string' && raw.id ? raw.id : `scene-${Date.now()}-${idx}`,
+    title: typeof raw?.title === 'string' && raw.title.trim() ? raw.title : `المشهد ${idx + 1}`,
+    locationId:
+      typeof raw?.locationId === 'string' && raw.locationId ? raw.locationId : 'loc_ancient_souq',
+    customLocationUrl:
+      typeof raw?.customLocationUrl === 'string' ? raw.customLocationUrl : undefined,
+    customLocationName:
+      typeof raw?.customLocationName === 'string' ? raw.customLocationName : undefined,
+    cameraMotion: cam,
+    atmosphere: atmo,
+    sceneBannerText: typeof raw?.sceneBannerText === 'string' ? raw.sceneBannerText : '',
+    characterIds,
+    lines,
+    transition: raw?.transition || 'fade',
+  };
+}
+
+export function ensureStoryDataOnProject(project: QuizProject): QuizProject {
+  if (
+    Array.isArray(project.storyCharacters) &&
+    project.storyCharacters.length > 0 &&
+    Array.isArray(project.storyScenes) &&
+    project.storyScenes.length > 0 &&
+    project.storySettings
+  ) {
+    return project;
+  }
+  return {
+    ...project,
+    storyTitle: project.storyTitle || 'ميزان الأمانة · قصة التاجر الصادق',
+    storyCharacters:
+      Array.isArray(project.storyCharacters) && project.storyCharacters.length > 0
+        ? project.storyCharacters
+        : createDefaultStoryCharacters(),
+    storyScenes:
+      Array.isArray(project.storyScenes) && project.storyScenes.length > 0
+        ? project.storyScenes
+        : createDefaultStoryScenes(),
+    storySettings: {
+      ...DEFAULT_STORY_CINEMA_SETTINGS,
+      ...(project.storySettings ?? {}),
+    },
+  };
+}
+
+export function createDefaultStoryProject(customName?: string): QuizProject {
+  const base = ensureStoryDataOnProject(createDefaultProject());
+  return {
+    ...base,
+    id: `story-proj-${Date.now()}`,
+    name: customName || 'مشروع قصة وحوار 3D',
+    studioMode: 'storyStudio',
+    storyTitle: customName || 'ميزان الأمانة · قصة التاجر الصادق',
+    updatedAt: Date.now(),
+  };
+}
+
 export function normalizeLoadedProject(
   result: Partial<QuizProject> | null | undefined
 ): QuizProject {
-  const base = createDefaultProject();
-  if (!result || !Array.isArray(result.slides) || result.slides.length === 0) {
+  const base = ensureStoryDataOnProject(createDefaultProject());
+  if (!result || (!Array.isArray(result.slides) && !Array.isArray(result.storyScenes))) {
     return base;
   }
+  const safeRawSlides =
+    Array.isArray(result.slides) && result.slides.length > 0 ? result.slides : base.slides;
 
   let mergedTemplate = {
     ...DEFAULT_TEMPLATE,
@@ -1572,7 +1792,7 @@ export function normalizeLoadedProject(
   };
 
   const seenSlideIds = new Set<string>();
-  const sanitizedSlides = result.slides.map((s, i) => {
+  const sanitizedSlides = safeRawSlides.map((s, i) => {
     const clean = sanitizeSlide(s, i);
     if (seenSlideIds.has(clean.id)) {
       clean.id = createUniqueId(`slide-${i + 1}`);
@@ -1659,6 +1879,21 @@ export function normalizeLoadedProject(
       ? result.primaryGameType || sanitizedSlides[0]?.slideType
       : undefined;
 
+  const sanitizedStoryChars =
+    Array.isArray(result.storyCharacters) && result.storyCharacters.length > 0
+      ? result.storyCharacters.map((c, idx) => sanitizeStoryCharacter(c, idx))
+      : createDefaultStoryCharacters();
+  const sanitizedStoryScenes =
+    Array.isArray(result.storyScenes) && result.storyScenes.length > 0
+      ? result.storyScenes.map((sc, idx) => sanitizeStoryScene(sc, idx))
+      : createDefaultStoryScenes();
+  const mergedStorySettings: StoryCinemaSettings = {
+    ...DEFAULT_STORY_CINEMA_SETTINGS,
+    ...(result.storySettings && typeof result.storySettings === 'object'
+      ? result.storySettings
+      : {}),
+  };
+
   return {
     ...base,
     ...result,
@@ -1667,8 +1902,16 @@ export function normalizeLoadedProject(
     workspaceType: inferredWorkspace,
     primaryGameType: resolvedPrimaryGameType,
     schemaVersion: CURRENT_SCHEMA_VERSION,
+    studioMode: result.studioMode === 'storyStudio' ? 'storyStudio' : 'quiz',
     preferredAiVoice: result.preferredAiVoice ?? 'Kore',
     slides: sanitizedSlides,
+    storyTitle:
+      typeof result.storyTitle === 'string' && result.storyTitle.trim()
+        ? result.storyTitle
+        : base.storyTitle,
+    storyCharacters: sanitizedStoryChars,
+    storyScenes: sanitizedStoryScenes,
+    storySettings: mergedStorySettings,
     template: mergedTemplate,
     timing: mergedTiming,
     audio: {
@@ -1744,9 +1987,13 @@ function toSummary(project: QuizProject): ProjectSummary {
   return {
     id: project.id,
     name: project.name || 'مشروع بدون اسم',
+    studioMode: project.studioMode === 'storyStudio' ? 'storyStudio' : 'quiz',
     workspaceType: wsType,
     primarySlideType: project.primaryGameType ?? project.slides?.[0]?.slideType,
-    slideCount: project.slides.length,
+    slideCount:
+      project.studioMode === 'storyStudio'
+        ? (project.storyScenes?.length ?? 1)
+        : project.slides.length,
     aspectRatio:
       project.template.aspectRatio === '16:9'
         ? '16:9'
@@ -1869,10 +2116,16 @@ async function rebuildProjectSummariesFromIdb(): Promise<ProjectSummary[]> {
         byId.set(proj.id, {
           id: proj.id,
           name: proj.name || 'مشروع بدون اسم',
+          studioMode: proj.studioMode === 'storyStudio' ? 'storyStudio' : 'quiz',
           workspaceType: inferProjectWorkspaceType(proj),
           primarySlideType:
             proj.primaryGameType ?? (Array.isArray(proj.slides) ? proj.slides[0]?.slideType : undefined),
-          slideCount: Array.isArray(proj.slides) ? proj.slides.length : 0,
+          slideCount:
+            proj.studioMode === 'storyStudio'
+              ? (Array.isArray(proj.storyScenes) ? proj.storyScenes.length : 1)
+              : Array.isArray(proj.slides)
+                ? proj.slides.length
+                : 0,
           aspectRatio:
             proj.template?.aspectRatio === '16:9'
               ? '16:9'

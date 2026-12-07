@@ -63,12 +63,6 @@ jobs:
           VITE_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID || '' }}
         run: npm run build
 
-      - name: Cache Android debug keystore for consistent updates
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-${{ github.repository_id }}-v2
-
       - name: Initialize & configure Capacitor Android project
         run: |
           if [ ! -d "android" ]; then
@@ -80,21 +74,24 @@ jobs:
             const fs = require("fs");
             const c = fs.readFileSync("capacitor.config.ts", "utf8");
             const m = c.match(/appId:\s*[\x27"]([^\x27"]+)[\x27"]/);
-            console.log(m ? m[1] : "com.quizpro.shortstudio2");
+            console.log(m ? m[1] : "com.quizpro.shortstudio3");
           ')
           APP_PKG_PATH=$(echo "$APP_ID" | tr "." "/")
           rm -rf android/app/src/main/java/com/getcapacitor
           mkdir -p "android/app/src/main/java/$APP_PKG_PATH"
-          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" android-native/MainActivity.java > "android/app/src/main/java/$APP_PKG_PATH/MainActivity.java"
-          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" android-native/BackgroundWorkService.java > "android/app/src/main/java/$APP_PKG_PATH/BackgroundWorkService.java"
+          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio3/${APP_ID}/g" android-native/MainActivity.java > "android/app/src/main/java/$APP_PKG_PATH/MainActivity.java"
+          sed -e "s/^package [^;]*;/package ${APP_ID};/" -e "s/com\.quizpro\.reelsstudio1/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio2/${APP_ID}/g" -e "s/com\.quizpro\.shortstudio3/${APP_ID}/g" android-native/BackgroundWorkService.java > "android/app/src/main/java/$APP_PKG_PATH/BackgroundWorkService.java"
           mkdir -p android/app/src/main/res/xml
           cp android-native/file_paths.xml android/app/src/main/res/xml/file_paths.xml
 
+          # Copy persistent fallback signing keystore so every build keeps the exact same signature
+          cp android-native/ci-sideload.p12 android/app/ci-sideload.p12
+
           APP_ID="$APP_ID" RUN_NUM="${{ github.run_number }}" node -e '
             const fs = require("fs");
-            const appId = process.env.APP_ID || "com.quizpro.shortstudio2";
+            const appId = process.env.APP_ID || "com.quizpro.shortstudio3";
             const runNum = parseInt(process.env.RUN_NUM || "1", 10) || 1;
-            const versionCode = 1000 + runNum;
+            const versionCode = 10000 + runNum;
 
             // 1. Patch AndroidManifest.xml with required permissions, optional hardware features, BackgroundWorkService, clean backup, and unique deep-link scheme
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -145,7 +142,7 @@ jobs:
               fs.writeFileSync(varsPath, v);
             }
 
-            // 3. Patch app/build.gradle with explicit appId, universal ABI, monotonic versionCode, and v1+v2+v3 signingConfigs
+            // 3. Patch app/build.gradle with explicit appId, universal ABI, monotonic versionCode, and unified v1+v2 signingConfigs
             const gradlePath = "android/app/build.gradle";
             let g = fs.readFileSync(gradlePath, "utf8");
             g = g.replace(/namespace\s*=?\s*"[^"]*"/, `namespace = "${appId}"`);
@@ -161,33 +158,58 @@ jobs:
             }
 
             if (!g.includes("signingConfigs")) {
-              const signingBlock = `    signingConfigs {\n        debug {\n            enableV1Signing = true\n            enableV2Signing = true\n            enableV3Signing = true\n        }\n        release {\n            enableV1Signing = true\n            enableV2Signing = true\n            enableV3Signing = true\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n                keyAlias System.getenv("ANDROID_KEY_ALIAS")\n                keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n            }\n        }\n    }\n    buildTypes {`;
+              const signingBlock = `    signingConfigs {\n        debug {\n            enableV1Signing = true\n            enableV2Signing = true\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n                keyAlias System.getenv("ANDROID_KEYSTORE_ALIAS")\n                keyPassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n            } else {\n                storeFile file("ci-sideload.p12")\n                storePassword "android"\n                keyAlias "quizpro"\n                keyPassword "android"\n            }\n        }\n        release {\n            enableV1Signing = true\n            enableV2Signing = true\n            if (System.getenv("ANDROID_KEYSTORE_PATH")) {\n                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n                keyAlias System.getenv("ANDROID_KEYSTORE_ALIAS")\n                keyPassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n            } else {\n                storeFile file("ci-sideload.p12")\n                storePassword "android"\n                keyAlias "quizpro"\n                keyPassword "android"\n            }\n        }\n    }\n    buildTypes {`;
               g = g.replace("    buildTypes {", signingBlock);
               g = g.replace(
                 /buildTypes\s*\{\s*release\s*\{/,
-                "buildTypes {\n        release {\n            signingConfig System.getenv(\"ANDROID_KEYSTORE_PATH\") ? signingConfigs.release : signingConfigs.debug"
+                "buildTypes {\n        release {\n            signingConfig signingConfigs.release"
               );
             }
 
             fs.writeFileSync(gradlePath, g);
 
-            // 4. Match adaptive icon background color to app icon
+            // 4. Match adaptive icon background color to dark obsidian app background (#0c0c0c)
             const bgXmlPath = "android/app/src/main/res/values/ic_launcher_background.xml";
             if (fs.existsSync(bgXmlPath)) {
               let bg = fs.readFileSync(bgXmlPath, "utf8");
-              bg = bg.replace(/#[0-9a-fA-F]{6}/, "#0f172a");
+              bg = bg.replace(/#[0-9a-fA-F]{6}/, "#0c0c0c");
               fs.writeFileSync(bgXmlPath, bg);
             }
           '
 
-      - name: Copy app launcher icons to Android resources
+      - name: Copy app launcher icons & dark splash screens to Android resources
         run: |
-          for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+          # Install crisp obsidian-gold launcher icons at proper density sizes
+          for spec in "mipmap-mdpi:48:108" "mipmap-hdpi:72:162" "mipmap-xhdpi:96:216" "mipmap-xxhdpi:144:324" "mipmap-xxxhdpi:192:432"; do
+            dir="${spec%%:*}"
+            rest="${spec#*:}"
+            sz="${rest%%:*}"
+            fg="${rest#*:}"
             mkdir -p "android/app/src/main/res/$dir"
-            cp public/pwa-192x192.png "android/app/src/main/res/$dir/ic_launcher.png"
-            cp public/pwa-maskable-512x512.png "android/app/src/main/res/$dir/ic_launcher_round.png"
-            cp public/pwa-512x512.png "android/app/src/main/res/$dir/ic_launcher_foreground.png"
+            if command -v convert >/dev/null 2>&1; then
+              convert public/pwa-512x512.png -resize "${sz}x${sz}" -strip "PNG32:android/app/src/main/res/$dir/ic_launcher.png"
+              convert public/pwa-maskable-512x512.png -resize "${sz}x${sz}" -strip "PNG32:android/app/src/main/res/$dir/ic_launcher_round.png"
+              convert public/pwa-512x512.png -resize "${fg}x${fg}" -strip "PNG32:android/app/src/main/res/$dir/ic_launcher_foreground.png"
+            else
+              cp public/pwa-192x192.png "android/app/src/main/res/$dir/ic_launcher.png"
+              cp public/pwa-maskable-512x512.png "android/app/src/main/res/$dir/ic_launcher_round.png"
+              cp public/pwa-512x512.png "android/app/src/main/res/$dir/ic_launcher_foreground.png"
+            fi
           done
+
+          # Replace default Capacitor splash screens with dark #0c0c0c obsidian studio background + centered logo
+          if command -v convert >/dev/null 2>&1; then
+            for splash in android/app/src/main/res/drawable*/splash.png; do
+              [ -f "$splash" ] || continue
+              dims=$(identify -format "%wx%h" "$splash" 2>/dev/null || echo "1080x1920")
+              w="${dims%%x*}"
+              h="${dims#*x}"
+              min_dim=$(( w < h ? w : h ))
+              icon_sz=$(( min_dim / 3 ))
+              [ "$icon_sz" -lt 160 ] && icon_sz=160
+              convert -size "${w}x${h}" "xc:#0c0c0c" \( public/pwa-512x512.png -resize "${icon_sz}x${icon_sz}" \) -gravity center -composite -strip "PNG32:$splash"
+            done
+          fi
 
       - name: Build Android Debug & Release APKs
         working-directory: android
@@ -246,10 +268,9 @@ jobs:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: ${{ steps.release_meta.outputs.name }}
           body: |
-            تم بناء تطبيق **استوديو كويز برو (QuizPro Reels Studio)** تلقائياً (الإصدار `1.0.${{ github.run_number }}`):
-            - **`quizpro-reels-release.apk`**: النسخة المعتمدة والموقّعة (v1+v2) للتثبيت المباشر على أندرويد.
-            - **`quizpro-reels-debug.apk`**: نسخة Debug للاختبار.
-            > **ملاحظة:** إذا ظهرت رسالة «الحزمة غير متوافقة» عند التثبيت، احذف أي نسخة قديمة مثبتة مسبقاً بنفس المعرّف ثم ثبّت **`quizpro-reels-release.apk`** (ولا تخلط بين نسخة debug و release).
+            تم بناء تطبيق **استوديو كويز برو (QuizPro Reels Studio)** تلقائياً (الإصدار `1.0.${{ github.run_number }}` · معرّف الحزمة `com.quizpro.shortstudio3`):
+            - **`quizpro-reels-release.apk`**: النسخة المعتمدة والموقّعة بتوقيع ثابت (v1+v2) للتثبيت المباشر على أندرويد.
+            - **`quizpro-reels-debug.apk`**: نسخة Debug للاختبار (بنفس مفتاح التوقيع).
           make_latest: true
           files: |
             release-apks/*.apk

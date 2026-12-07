@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  Clapperboard,
   Cloud,
   Copy,
   Download,
@@ -26,6 +27,7 @@ import { applyBrandKitToTemplate, getBoundBrandKitForWorkspace } from '../storag
 import { CustomTemplatePreset, getDefaultCustomPreset } from '../storage/customPresets';
 import {
   ProjectSummary,
+  createDefaultStoryProject,
   deepCloneProject,
   deepCloneValue,
   deleteProjectFromStore,
@@ -153,18 +155,23 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
     return () => window.removeEventListener('quizpro-cloud-synced', onCloudSynced);
   }, [isOpen]);
 
+  const isCurrentStory = currentProject.studioMode === 'storyStudio';
   const filteredOtherProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return projects.filter((p) => {
       if (p.id === currentProject.id) return false;
-      if (scopeFilter === 'workspace' && (p.workspaceType ?? 'quiz4') !== resolvedWorkspace) {
-        return false;
+      if (scopeFilter === 'workspace') {
+        if (isCurrentStory) {
+          if (p.studioMode !== 'storyStudio') return false;
+        } else if (p.studioMode === 'storyStudio' || (p.workspaceType ?? 'quiz4') !== resolvedWorkspace) {
+          return false;
+        }
       }
       if (ratioFilter !== 'all' && p.aspectRatio !== ratioFilter) return false;
       if (q && !p.name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [projects, currentProject.id, scopeFilter, resolvedWorkspace, ratioFilter, searchQuery]);
+  }, [projects, currentProject.id, scopeFilter, resolvedWorkspace, isCurrentStory, ratioFilter, searchQuery]);
 
   if (!isOpen) return null;
 
@@ -208,6 +215,20 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
 
       await saveProjectToStore(fresh, { setAsActive: true });
       onSelectProject(fresh);
+      onClose();
+    } finally {
+      setIsSwitching(false);
+    }
+  };
+
+  const handleCreateStoryProject = async () => {
+    if (isSwitching) return;
+    setIsSwitching(true);
+    try {
+      await flushOutgoing();
+      const freshStory = createDefaultStoryProject(`قصة وحوار 3D · ${projects.length + 1}`);
+      await saveProjectToStore(freshStory, { setAsActive: true });
+      onSelectProject(freshStory);
       onClose();
     } finally {
       setIsSwitching(false);
@@ -472,10 +493,15 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-[#00B050] dark:text-[#6ee7b7]">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
-                <span>المشروع المفتوح الآن ({activeWorkspaceMeta.shortLabel})</span>
+                <span>
+                  المشروع المفتوح الآن ({isCurrentStory ? 'وضع القصة 3D' : activeWorkspaceMeta.shortLabel})
+                </span>
               </div>
               <div className="text-[11px] text-[var(--pmuted)] font-mono-nums">
-                {currentProject.slides.length} شرائح · {currentProject.template.aspectRatio}
+                {isCurrentStory
+                  ? `${currentProject.storyScenes?.length ?? 0} مشاهد`
+                  : `${currentProject.slides.length} شرائح`}{' '}
+                · {currentProject.template.aspectRatio}
               </div>
             </div>
 
@@ -516,6 +542,16 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
             )}
 
             <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isSwitching}
+                onClick={() => void handleCreateStoryProject()}
+                className="flex items-center justify-center gap-1.5 py-2 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-xs font-extrabold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Clapperboard className="w-4 h-4" />
+                <span>مشروع قصة 3D جديد</span>
+              </button>
+
               <button
                 type="button"
                 disabled={isSwitching}
@@ -669,9 +705,11 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
               <div className="flex flex-col gap-3">
                 {filteredOtherProjects.map((p) => {
                   const isConfirmingDelete = confirmDeleteId === p.id;
-                  const wsLabel =
-                    WORKSPACE_TYPES.find((w) => w.id === (p.workspaceType ?? 'quiz4'))?.shortLabel ??
-                    '4 خيارات';
+                  const isStoryItem = p.studioMode === 'storyStudio';
+                  const wsLabel = isStoryItem
+                    ? 'وضع القصة 3D'
+                    : WORKSPACE_TYPES.find((w) => w.id === (p.workspaceType ?? 'quiz4'))?.shortLabel ??
+                      '4 خيارات';
                   return (
                     <div
                       key={p.id}
@@ -687,9 +725,13 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                           {p.name}
                         </div>
                         <div className="flex items-center gap-2 text-[11px] text-[var(--pmuted)] mt-1 font-mono-nums">
-                          <span>{wsLabel}</span>
+                          <span className={isStoryItem ? 'text-amber-500 dark:text-amber-300 font-bold' : ''}>
+                            {wsLabel}
+                          </span>
                           <span aria-hidden="true">·</span>
-                          <span>{p.slideCount} شرائح</span>
+                          <span>
+                            {p.slideCount} {isStoryItem ? 'مشاهد' : 'شرائح'}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span>{p.aspectRatio}</span>
                           <span aria-hidden="true">·</span>

@@ -51,6 +51,54 @@
     --ok: #10b981;
   }
 
+  :root[data-studio-skin='obsidian'] {
+    --page: #090b10;
+    --panel: #11141c;
+    --surface: #181c27;
+    --ptxt: #f1f5f9;
+    --pmuted: #94a3b8;
+    --pline: #262c3d;
+    --sand: #f1d99a;
+    --gold: #f59e0b;
+    --ok: #10b981;
+  }
+
+  :root[data-studio-skin='midnight'] {
+    --page: #060a14;
+    --panel: #0d1526;
+    --surface: #131e36;
+    --ptxt: #f1f5f9;
+    --pmuted: #93a7c8;
+    --pline: #223254;
+    --sand: #bae6fd;
+    --gold: #38bdf8;
+    --ok: #10b981;
+  }
+
+  :root[data-studio-skin='warm'] {
+    --page: #0c0c0c;
+    --panel: #221c12;
+    --surface: #17130c;
+    --ptxt: #f4ead2;
+    --pmuted: #b8a684;
+    --pline: #5a4a2a;
+    --sand: #edd6a2;
+    --gold: #d4a73a;
+    --ok: #00b050;
+  }
+
+  :root[data-studio-skin='light'] {
+    --page: #f1f5f9;
+    --panel: #ffffff;
+    --surface: #f8fafc;
+    --ptxt: #0f172a;
+    --pmuted: #475569;
+    --pline: #cbd5e1;
+    --sand: #92400e;
+    --gold: #d97706;
+    --ok: #059669;
+  }
+
   body {
     background-color: var(--page);
     color: var(--ptxt);

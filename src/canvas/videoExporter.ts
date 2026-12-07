@@ -10,14 +10,17 @@ import { encodeAudioBufferToWavBlob, soundEngine } from '../audio/soundEngine';
 import {
   AudioSettings,
   QuestionSlide,
+  QuizProject,
   TemplateSettings,
   TimingSettings,
   computeProjectTimeline,
+  computeStoryTimeline,
   getActiveExportSlides,
   getCanvasDimensions,
   getEndCardDuration,
   getIntroHookDuration,
   getSlidesContentDuration,
+  getStoryTotalDuration,
   getTotalDuration,
   getVoiceSpeedRate,
   isNarrativeSlideType,
@@ -32,6 +35,15 @@ import {
   pruneRendererCaches,
   renderQuizFrame,
 } from './quizRenderer';
+import { preloadStoryAssets, renderStoryFrame } from './storyRenderer';
+import {
+  DimensionsPlan,
+  ExportQualityTier,
+  MimeCandidate,
+  getPreferredMediaRecorderMimeTypes,
+  probeExportCapabilities,
+  resolveExportDimensionPlans,
+} from './exportCapabilities';
 import {
   isTimeCoveredByAiPresenterAudio,
   pauseAllCachedAiPresenterVideos,
@@ -60,6 +72,7 @@ export type ExportResolutionPreference = 'auto' | '720p' | '1080p';
 export interface ExportVideoOptions {
   formatPreference?: ExportFormatPreference;
   resolutionPreference?: ExportResolutionPreference;
+  qualityTier?: ExportQualityTier;
   includeAudio?: boolean;
   getPreviewCanvas?: () => HTMLCanvasElement | null;
 }
@@ -69,12 +82,26 @@ export interface ExportProgress {
   currentTime: number;
   totalDuration: number;
   statusText: string;
+  stage?: 'preparing' | 'rendering' | 'finalizing';
+  engineLabel?: string;
+  fallbackNotice?: string;
 }
 
 export interface ExportResult {
   blob: Blob;
   mimeType: string;
   extension: 'mp4' | 'webm';
+  engine: 'webcodecs' | 'mediarecorder';
+  engineLabel: string;
+  codecLabel: string;
+  width: number;
+  height: number;
+  fps: number;
+  qualityTier: ExportQualityTier;
+  hasAudio: boolean;
+  usedFallback: boolean;
+  fallbackReason?: string;
+  durationSec: number;
 }
 
 interface ScheduledTimelineAudio {
@@ -83,82 +110,19 @@ interface ScheduledTimelineAudio {
   event: TimelineSoundEvent;
 }
 
-interface MimeCandidate {
-  mimeType: string;
-  extension: 'mp4' | 'webm';
+interface ScheduledStoryAudio {
+  time: number;
+  maxDuration?: number;
+  type: 'introHook' | 'sceneEnter' | 'dialogueLine';
+  sceneIndex: number;
+  lineIndex?: number;
 }
 
-interface DimensionsPlan {
-  width: number;
-  height: number;
-  label: '1080p' | '720p';
-  videoBitrate: number;
-}
-
-const EXPORT_FPS = 30;
+const DEFAULT_EXPORT_FPS = 30;
+const OPUS_VALID_RATES = [48000, 24000, 16000, 12000, 8000] as const;
 
 function sleepMs(ms: number): Promise<void> {
   return unthrottledSleepMs(ms);
-}
-
-function isAppleBrowser(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  const isIos = /iPad|iPhone|iPod/i.test(ua);
-  const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|Android|Edg|CriOS|FxiOS/i.test(ua);
-  return isIos || isSafari;
-}
-
-function isMobileBrowser(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua);
-}
-
-function makeEven(n: number): number {
-  const rounded = Math.max(2, Math.round(n));
-  return rounded % 2 === 0 ? rounded : rounded - 1;
-}
-
-function resolveDimensionPlans(
-  baseWidth: number,
-  baseHeight: number,
-  resPref: ExportResolutionPreference
-): DimensionsPlan[] {
-  const fullW = makeEven(baseWidth);
-  const fullH = makeEven(baseHeight);
-  const fullPlan: DimensionsPlan = {
-    width: fullW,
-    height: fullH,
-    label: '1080p',
-    videoBitrate: 5_200_000,
-  };
-
-  const shortSide = Math.min(fullW, fullH);
-  const scale720 = shortSide > 720 ? 720 / shortSide : 1;
-  const hdW = makeEven(fullW * scale720);
-  const hdH = makeEven(fullH * scale720);
-  const hdPlan: DimensionsPlan = {
-    width: hdW,
-    height: hdH,
-    label: '720p',
-    videoBitrate: 3_000_000,
-  };
-
-  const hasDistinctHd = hdW < fullW || hdH < fullH;
-  if (!hasDistinctHd) {
-    return [fullPlan];
-  }
-
-  if (resPref === '720p') {
-    return [hdPlan];
-  }
-  if (resPref === '1080p') {
-    return [fullPlan, hdPlan];
-  }
-
-  // 'auto': mobile/Android phones encode faster, cleaner, and without hardware codec OOM at 720p
-  return isMobileBrowser() ? [hdPlan] : [fullPlan, hdPlan];
 }
 
 function drawScaledPreview(
@@ -175,48 +139,77 @@ function drawScaledPreview(
   }
 }
 
-function getPreferredMimeTypes(formatPref: ExportFormatPreference = 'auto'): MimeCandidate[] {
-  const mp4Candidates: MimeCandidate[] = [
-    { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4;codecs=avc1.640028,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4', extension: 'mp4' },
-  ];
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined, removeFromDom = false): void {
+  if (!canvas) return;
+  try {
+    if (removeFromDom && canvas.parentNode) {
+      canvas.parentNode.removeChild(canvas);
+    }
+  } catch {
+    // ignore DOM removal issues
+  }
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // ignore canvas resize issues
+  }
+}
 
-  const webmCandidates: MimeCandidate[] = [
-    { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' },
-    { mimeType: 'video/webm;codecs=vp9,opus', extension: 'webm' },
-    { mimeType: 'video/webm;codecs=vp8', extension: 'webm' },
-    { mimeType: 'video/webm', extension: 'webm' },
-  ];
+async function resampleAudioBuffer(
+  source: AudioBuffer,
+  targetSampleRate: number
+): Promise<AudioBuffer> {
+  if (source.sampleRate === targetSampleRate) {
+    return source;
+  }
+  const channels = Math.min(2, Math.max(1, source.numberOfChannels));
+  const targetLength = Math.max(1, Math.ceil((source.length / source.sampleRate) * targetSampleRate));
 
-  const preferMp4 = formatPref === 'mp4' || (formatPref === 'auto' && isAppleBrowser());
+  if (typeof OfflineAudioContext !== 'undefined') {
+    try {
+      const offline = new OfflineAudioContext(channels, targetLength, targetSampleRate);
+      const bufferSrc = offline.createBufferSource();
+      bufferSrc.buffer = source;
+      bufferSrc.connect(offline.destination);
+      bufferSrc.start(0);
+      return await offline.startRendering();
+    } catch {
+      // fall back to linear resampling below
+    }
+  }
 
-  const ordered = preferMp4
-    ? [...mp4Candidates, ...webmCandidates]
-    : [...webmCandidates, ...mp4Candidates];
+  const ratio = source.sampleRate / targetSampleRate;
+  const outChannels: Float32Array[] = [];
+  for (let ch = 0; ch < channels; ch++) {
+    const srcData = source.getChannelData(ch);
+    const dstData = new Float32Array(targetLength);
+    for (let i = 0; i < targetLength; i++) {
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const s0 = srcData[Math.min(idx, srcData.length - 1)] ?? 0;
+      const s1 = srcData[Math.min(idx + 1, srcData.length - 1)] ?? s0;
+      dstData[i] = s0 + (s1 - s0) * frac;
+    }
+    outChannels.push(dstData);
+  }
 
-  const supported =
-    typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
-      ? ordered.filter((c) => {
-          try {
-            return MediaRecorder.isTypeSupported(c.mimeType);
-          } catch {
-            return false;
-          }
-        })
-      : [];
-
-  const fallbackExt: 'mp4' | 'webm' = preferMp4 ? 'mp4' : 'webm';
-  const result = [...supported, { mimeType: '', extension: fallbackExt }];
-
-  const seen = new Set<string>();
-  return result.filter((item) => {
-    const key = `${item.mimeType}|${item.extension}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return {
+    sampleRate: targetSampleRate,
+    length: targetLength,
+    duration: targetLength / targetSampleRate,
+    numberOfChannels: channels,
+    getChannelData: (channel: number) => outChannels[Math.min(channel, outChannels.length - 1)],
+    copyFromChannel: (destination: Float32Array, channelNumber: number, bufferOffset = 0) => {
+      const ch = outChannels[Math.min(channelNumber, outChannels.length - 1)];
+      destination.set(ch.subarray(bufferOffset, bufferOffset + destination.length));
+    },
+    copyToChannel: (srcArr: Float32Array, channelNumber: number, bufferOffset = 0) => {
+      const ch = outChannels[Math.min(channelNumber, outChannels.length - 1)];
+      ch.set(srcArr, bufferOffset);
+    },
+  } as unknown as AudioBuffer;
 }
 
 function buildScheduledAudioPlan(
@@ -533,13 +526,94 @@ function buildScheduledAudioPlan(
   return { events, speechIntervals };
 }
 
+function buildStoryScheduledAudioPlan(
+  project: QuizProject,
+  totalDuration: number
+): {
+  events: ScheduledStoryAudio[];
+  speechIntervals: Array<{ start: number; end: number }>;
+} {
+  const events: ScheduledStoryAudio[] = [];
+  const speechIntervals: Array<{ start: number; end: number }> = [];
+  const scenes = project.storyScenes ?? [];
+  const schedules = computeStoryTimeline(
+    scenes,
+    project.timing,
+    project.storySettings,
+    project.template
+  );
+
+  const introDur = getIntroHookDuration(project.template, project.timing);
+  if (introDur > 0 && scenes.length > 0) {
+    const firstStart = schedules[0]?.startTime ?? introDur;
+    const bound = Math.max(0.15, firstStart - 0.02);
+    events.push({
+      time: 0,
+      maxDuration: bound,
+      type: 'introHook',
+      sceneIndex: 0,
+    });
+    if (project.template.introHookAudio?.dataUrl && (project.template.introHookAudio.duration ?? 0) > 0.2) {
+      speechIntervals.push({
+        start: 0,
+        end: Math.min(bound, project.template.introHookAudio.duration),
+      });
+    }
+  }
+
+  for (let sIdx = 0; sIdx < schedules.length; sIdx++) {
+    const sched = schedules[sIdx];
+    const scene = scenes[sIdx];
+    const nextSceneStart =
+      sIdx < schedules.length - 1 ? schedules[sIdx + 1].startTime : totalDuration;
+
+    if (sIdx > 0) {
+      events.push({
+        time: sched.startTime,
+        maxDuration: 0.28,
+        type: 'sceneEnter',
+        sceneIndex: sIdx,
+      });
+    }
+
+    for (let lIdx = 0; lIdx < sched.lines.length; lIdx++) {
+      const ls = sched.lines[lIdx];
+      const line = scene?.lines?.[lIdx];
+      const nextLineStart =
+        lIdx < sched.lines.length - 1 ? sched.lines[lIdx + 1].startTime : nextSceneStart;
+      const maxDur = Math.max(0.2, nextLineStart - ls.startTime - 0.02);
+      if (line?.voiceClip?.dataUrl) {
+        events.push({
+          time: ls.startTime,
+          maxDuration: maxDur,
+          type: 'dialogueLine',
+          sceneIndex: sIdx,
+          lineIndex: lIdx,
+        });
+        const dur = line.voiceClip.duration > 0.1 ? line.voiceClip.duration : ls.duration;
+        if (dur > 0.2) {
+          speechIntervals.push({
+            start: ls.startTime,
+            end: ls.startTime + Math.min(dur, maxDur),
+          });
+        }
+      }
+    }
+  }
+
+  events.sort((a, b) => a.time - b.time);
+  return { events, speechIntervals };
+}
+
 interface WebCodecsPlan {
   container: 'mp4' | 'webm';
   videoConfig: VideoEncoderConfig;
   webmVideoCodec?: 'V_VP8' | 'V_VP9';
   audioConfig: AudioEncoderConfig | null;
   webmAudioCodec?: 'A_OPUS';
+  audioBufferForPlan: AudioBuffer | null;
   mimeType: string;
+  codecLabel: string;
 }
 
 async function probeWebCodecsPlans(
@@ -548,15 +622,24 @@ async function probeWebCodecsPlans(
   audioBuffer: AudioBuffer | null,
   requireAudio: boolean
 ): Promise<WebCodecsPlan[]> {
-  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+  if (
+    typeof VideoEncoder === 'undefined' ||
+    typeof VideoFrame === 'undefined' ||
+    typeof VideoEncoder.isConfigSupported !== 'function'
+  ) {
     return [];
   }
-  if (requireAudio && (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined')) {
+  if (
+    requireAudio &&
+    (typeof AudioEncoder === 'undefined' ||
+      typeof AudioData === 'undefined' ||
+      typeof AudioEncoder.isConfigSupported !== 'function')
+  ) {
     return [];
   }
 
   const plans: WebCodecsPlan[] = [];
-  const sampleRate = audioBuffer ? audioBuffer.sampleRate : 48000;
+  const rawSampleRate = audioBuffer ? audioBuffer.sampleRate : 48000;
   const numChannels = audioBuffer ? Math.min(2, Math.max(1, audioBuffer.numberOfChannels)) : 2;
 
   let cachedAacConfig: AudioEncoderConfig | null | undefined;
@@ -566,13 +649,13 @@ async function probeWebCodecsPlans(
     const candidates: AudioEncoderConfig[] = [
       {
         codec: 'mp4a.40.2',
-        sampleRate,
+        sampleRate: rawSampleRate,
         numberOfChannels: numChannels,
         bitrate: 128_000,
       },
       {
         codec: 'mp4a.40.2',
-        sampleRate,
+        sampleRate: rawSampleRate,
         numberOfChannels: numChannels,
       },
     ];
@@ -591,27 +674,33 @@ async function probeWebCodecsPlans(
     return null;
   };
 
+  let opusBuffer: AudioBuffer | null | undefined;
   let cachedOpusConfig: AudioEncoderConfig | null | undefined;
-  const resolveOpusConfig = async (): Promise<AudioEncoderConfig | null> => {
+  const resolveOpusPlan = async (): Promise<{
+    config: AudioEncoderConfig;
+    buffer: AudioBuffer;
+  } | null> => {
     if (!requireAudio || !audioBuffer) return null;
-    if (cachedOpusConfig !== undefined) return cachedOpusConfig;
-    // Opus strictly accepts standard rates (48000, 24000, 16000, 12000, 8000)
-    const validOpusRates = [48000, 24000, 16000, 12000, 8000];
-    if (!validOpusRates.includes(sampleRate)) {
-      cachedOpusConfig = null;
-      return null;
+    if (cachedOpusConfig !== undefined) {
+      return cachedOpusConfig && opusBuffer
+        ? { config: cachedOpusConfig, buffer: opusBuffer }
+        : null;
     }
+    const isValidOpusRate = (OPUS_VALID_RATES as readonly number[]).includes(rawSampleRate);
+    opusBuffer = isValidOpusRate ? audioBuffer : await resampleAudioBuffer(audioBuffer, 48000);
+    const opusRate = opusBuffer.sampleRate;
+    const opusChannels = Math.min(2, Math.max(1, opusBuffer.numberOfChannels));
     const candidates: AudioEncoderConfig[] = [
       {
         codec: 'opus',
-        sampleRate,
-        numberOfChannels: numChannels,
+        sampleRate: opusRate,
+        numberOfChannels: opusChannels,
         bitrate: 128_000,
       },
       {
         codec: 'opus',
-        sampleRate,
-        numberOfChannels: numChannels,
+        sampleRate: opusRate,
+        numberOfChannels: opusChannels,
       },
     ];
     for (const cfg of candidates) {
@@ -619,7 +708,7 @@ async function probeWebCodecsPlans(
         const res = await AudioEncoder.isConfigSupported(cfg);
         if (res.supported) {
           cachedOpusConfig = res.config ?? cfg;
-          return cachedOpusConfig;
+          return { config: cachedOpusConfig, buffer: opusBuffer };
         }
       } catch {
         // try next
@@ -629,56 +718,103 @@ async function probeWebCodecsPlans(
     return null;
   };
 
+  const seenKeys = new Set<string>();
+
   for (const container of containerOrder) {
     if (container === 'mp4') {
       const audioConfig = await resolveAacConfig();
       if (requireAudio && !audioConfig) {
         continue;
       }
-      const avcCodecs = [
-        'avc1.640028', // High L4.0 (handles 1080p)
-        'avc1.4d002a', // Main L4.2 (handles 1080p)
-        'avc1.420028', // Baseline L4.0 (handles 1080p)
-        'avc1.42E01F', // Constrained Baseline L3.1 (720p safe)
-        'avc1.42001f',
-      ];
-      for (const codec of avcCodecs) {
+      const avcCandidates: Array<{
+        codec: string;
+        hardwareAcceleration?: HardwareAcceleration;
+        label: string;
+      }> =
+        dims.label === '720p'
+          ? [
+              { codec: 'avc1.42E01F', label: 'H.264 Constrained L3.1' },
+              { codec: 'avc1.4d002a', label: 'H.264 Main L4.2' },
+              { codec: 'avc1.640028', label: 'H.264 High L4.0' },
+              { codec: 'avc1.42001f', label: 'H.264 Baseline L3.1' },
+              {
+                codec: 'avc1.42E01F',
+                hardwareAcceleration: 'prefer-software',
+                label: 'H.264 Software',
+              },
+            ]
+          : [
+              { codec: 'avc1.640028', label: 'H.264 High L4.0' },
+              { codec: 'avc1.4d002a', label: 'H.264 Main L4.2' },
+              { codec: 'avc1.420028', label: 'H.264 Baseline L4.0' },
+              { codec: 'avc1.42E01F', label: 'H.264 Constrained L3.1' },
+              { codec: 'avc1.42001f', label: 'H.264 Baseline L3.1' },
+              {
+                codec: 'avc1.42E01F',
+                hardwareAcceleration: 'prefer-software',
+                label: 'H.264 Software',
+              },
+            ];
+      for (const cand of avcCandidates) {
         const cfg: VideoEncoderConfig = {
-          codec,
+          codec: cand.codec,
           width: dims.width,
           height: dims.height,
           bitrate: dims.videoBitrate,
-          framerate: EXPORT_FPS,
+          framerate: dims.fps,
           avc: { format: 'avc' },
+          ...(cand.hardwareAcceleration
+            ? { hardwareAcceleration: cand.hardwareAcceleration }
+            : {}),
         };
         try {
           const sup = await VideoEncoder.isConfigSupported(cfg);
           if (sup.supported) {
-            plans.push({
-              container: 'mp4',
-              videoConfig: sup.config ?? cfg,
-              audioConfig,
-              mimeType: 'video/mp4',
-            });
-            break;
+            const finalCfg = sup.config
+              ? { ...cfg, ...sup.config, avc: { format: 'avc' as const } }
+              : cfg;
+            const key = `mp4|${finalCfg.codec}|${finalCfg.hardwareAcceleration ?? 'auto'}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              plans.push({
+                container: 'mp4',
+                videoConfig: finalCfg,
+                audioConfig,
+                audioBufferForPlan: audioConfig ? audioBuffer : null,
+                mimeType: 'video/mp4',
+                codecLabel: audioConfig ? `${cand.label} + AAC` : cand.label,
+              });
+            }
           }
         } catch {
           // try next codec
         }
       }
     } else {
-      const audioConfig = await resolveOpusConfig();
-      if (requireAudio && !audioConfig) {
+      const opusResolved = await resolveOpusPlan();
+      if (requireAudio && !opusResolved) {
         continue;
       }
       const webmCodecs: Array<{
         codec: string;
         muxerCodec: 'V_VP8' | 'V_VP9';
         hardwareAcceleration?: HardwareAcceleration;
+        label: string;
       }> = [
-        { codec: 'vp8', muxerCodec: 'V_VP8' },
-        { codec: 'vp09.00.10.08', muxerCodec: 'V_VP9' },
-        { codec: 'vp8', muxerCodec: 'V_VP8', hardwareAcceleration: 'prefer-software' },
+        { codec: 'vp8', muxerCodec: 'V_VP8', label: 'VP8' },
+        { codec: 'vp09.00.10.08', muxerCodec: 'V_VP9', label: 'VP9' },
+        {
+          codec: 'vp8',
+          muxerCodec: 'V_VP8',
+          hardwareAcceleration: 'prefer-software',
+          label: 'VP8 Software',
+        },
+        {
+          codec: 'vp09.00.10.08',
+          muxerCodec: 'V_VP9',
+          hardwareAcceleration: 'prefer-software',
+          label: 'VP9 Software',
+        },
       ];
       for (const wc of webmCodecs) {
         const cfg: VideoEncoderConfig = {
@@ -686,20 +822,27 @@ async function probeWebCodecsPlans(
           width: dims.width,
           height: dims.height,
           bitrate: dims.videoBitrate,
-          framerate: EXPORT_FPS,
+          framerate: dims.fps,
           ...(wc.hardwareAcceleration ? { hardwareAcceleration: wc.hardwareAcceleration } : {}),
         };
         try {
           const sup = await VideoEncoder.isConfigSupported(cfg);
           if (sup.supported) {
-            plans.push({
-              container: 'webm',
-              videoConfig: sup.config ?? cfg,
-              webmVideoCodec: wc.muxerCodec,
-              audioConfig,
-              webmAudioCodec: audioConfig ? 'A_OPUS' : undefined,
-              mimeType: 'video/webm',
-            });
+            const finalCfg = sup.config ? { ...cfg, ...sup.config } : cfg;
+            const key = `webm|${finalCfg.codec}|${finalCfg.hardwareAcceleration ?? 'auto'}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              plans.push({
+                container: 'webm',
+                videoConfig: finalCfg,
+                webmVideoCodec: wc.muxerCodec,
+                audioConfig: opusResolved ? opusResolved.config : null,
+                webmAudioCodec: opusResolved ? 'A_OPUS' : undefined,
+                audioBufferForPlan: opusResolved ? opusResolved.buffer : null,
+                mimeType: 'video/webm',
+                codecLabel: opusResolved ? `${wc.label} + Opus` : wc.label,
+              });
+            }
           }
         } catch {
           // try next
@@ -716,25 +859,30 @@ async function encodeWithWebCodecsPlan(
   baseWidth: number,
   baseHeight: number,
   dims: DimensionsPlan,
+  qualityTier: ExportQualityTier,
+  usedFallback: boolean,
+  fallbackReason: string | undefined,
   totalDuration: number,
   sSlides: QuestionSlide[],
   sTemplate: TemplateSettings,
   timing: TimingSettings,
   sAudio: AudioSettings,
-  masterAudioBuffer: AudioBuffer | null,
   onProgress: (p: ExportProgress) => void,
   signal: AbortSignal,
-  getPreviewCanvas?: () => HTMLCanvasElement | null
+  getPreviewCanvas?: () => HTMLCanvasElement | null,
+  renderFrameOverride?: (ctx: CanvasRenderingContext2D, frameTime: number) => void
 ): Promise<ExportResult> {
   if (signal.aborted) {
     throw new Error('تم إلغاء التصدير.');
   }
 
+  const engineLabel = `WebCodecs · ${plan.container.toUpperCase()} (${dims.label})`;
   const renderCanvas = document.createElement('canvas');
   renderCanvas.width = baseWidth;
   renderCanvas.height = baseHeight;
   const renderCtx = renderCanvas.getContext('2d', { alpha: false });
   if (!renderCtx) {
+    releaseCanvas(renderCanvas);
     throw new Error('تعذر تهيئة محرك الرسم.');
   }
   renderCtx.imageSmoothingEnabled = true;
@@ -748,16 +896,22 @@ async function encodeWithWebCodecsPlan(
   }
   const outputCtx = needsDownscale ? outputCanvas.getContext('2d', { alpha: false }) : renderCtx;
   if (!outputCtx) {
+    if (needsDownscale) releaseCanvas(outputCanvas);
+    releaseCanvas(renderCanvas);
     throw new Error('تعذر تهيئة طبقة التحجيم.');
   }
   outputCtx.imageSmoothingEnabled = true;
   outputCtx.imageSmoothingQuality = 'high';
 
-  const hasAudio = Boolean(plan.audioConfig && masterAudioBuffer);
-  const mp4Target = plan.container === 'mp4' ? new Mp4ArrayBufferTarget() : null;
-  const webmTarget = plan.container === 'webm' ? new WebmArrayBufferTarget() : null;
+  const audioBuffer = plan.audioBufferForPlan;
+  const hasAudio = Boolean(plan.audioConfig && audioBuffer);
+  const audioChannels = audioBuffer ? Math.min(2, Math.max(1, audioBuffer.numberOfChannels)) : 2;
+  let mp4Target: Mp4ArrayBufferTarget | null =
+    plan.container === 'mp4' ? new Mp4ArrayBufferTarget() : null;
+  let webmTarget: WebmArrayBufferTarget | null =
+    plan.container === 'webm' ? new WebmArrayBufferTarget() : null;
 
-  const mp4Muxer =
+  let mp4Muxer: Mp4Muxer<Mp4ArrayBufferTarget> | null =
     plan.container === 'mp4' && mp4Target
       ? new Mp4Muxer({
           target: mp4Target,
@@ -765,14 +919,14 @@ async function encodeWithWebCodecsPlan(
             codec: 'avc',
             width: dims.width,
             height: dims.height,
-            frameRate: EXPORT_FPS,
+            frameRate: dims.fps,
           },
-          ...(hasAudio && masterAudioBuffer
+          ...(hasAudio && audioBuffer
             ? {
                 audio: {
                   codec: 'aac',
-                  numberOfChannels: Math.min(2, Math.max(1, masterAudioBuffer.numberOfChannels)),
-                  sampleRate: masterAudioBuffer.sampleRate,
+                  numberOfChannels: audioChannels,
+                  sampleRate: audioBuffer.sampleRate,
                 },
               }
             : {}),
@@ -781,7 +935,7 @@ async function encodeWithWebCodecsPlan(
         })
       : null;
 
-  const webmMuxer =
+  let webmMuxer: WebmMuxer<WebmArrayBufferTarget> | null =
     plan.container === 'webm' && webmTarget
       ? new WebmMuxer({
           target: webmTarget,
@@ -789,14 +943,14 @@ async function encodeWithWebCodecsPlan(
             codec: plan.webmVideoCodec ?? 'V_VP8',
             width: dims.width,
             height: dims.height,
-            frameRate: EXPORT_FPS,
+            frameRate: dims.fps,
           },
-          ...(hasAudio && masterAudioBuffer
+          ...(hasAudio && audioBuffer
             ? {
                 audio: {
                   codec: plan.webmAudioCodec ?? 'A_OPUS',
-                  numberOfChannels: Math.min(2, Math.max(1, masterAudioBuffer.numberOfChannels)),
-                  sampleRate: masterAudioBuffer.sampleRate,
+                  numberOfChannels: audioChannels,
+                  sampleRate: audioBuffer.sampleRate,
                 },
               }
             : {}),
@@ -806,9 +960,12 @@ async function encodeWithWebCodecsPlan(
 
   let fatalError: Error | null = null;
   let videoChunksEmitted = 0;
+  let audioChunksEmitted = 0;
+  let encodersClosed = false;
 
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
+      if (encodersClosed || fatalError) return;
       videoChunksEmitted += 1;
       try {
         if (mp4Muxer) {
@@ -833,6 +990,8 @@ async function encodeWithWebCodecsPlan(
   if (hasAudio && plan.audioConfig) {
     audioEncoder = new AudioEncoder({
       output: (chunk, meta) => {
+        if (encodersClosed || fatalError) return;
+        audioChunksEmitted += 1;
         try {
           if (mp4Muxer) {
             mp4Muxer.addAudioChunk(chunk, meta);
@@ -860,11 +1019,10 @@ async function encodeWithWebCodecsPlan(
     }
 
     // 1. Encode offline mixed PCM audio track deterministically
-    if (audioEncoder && masterAudioBuffer) {
-      const sr = masterAudioBuffer.sampleRate;
-      const numChannels = Math.min(2, Math.max(1, masterAudioBuffer.numberOfChannels));
+    if (audioEncoder && audioBuffer) {
+      const sr = audioBuffer.sampleRate;
       const maxAudioFrames = Math.min(
-        masterAudioBuffer.length,
+        audioBuffer.length,
         Math.max(1, Math.round(totalDuration * sr))
       );
       const chunkFrames = 4096;
@@ -877,29 +1035,31 @@ async function encodeWithWebCodecsPlan(
         while (audioEncoder.encodeQueueSize > 10) {
           if (signal.aborted) throw new Error('تم إلغاء التصدير.');
           if (fatalError) throw fatalError;
-          if (performance.now() - waitStart > 8000) {
+          if (performance.now() - waitStart > 10_000) {
             throw new Error('توقف مشفر الصوت عن الاستجابة.');
           }
           await sleepMs(6);
         }
 
         const count = Math.min(chunkFrames, maxAudioFrames - offset);
-        const planar = new Float32Array(count * numChannels);
-        for (let ch = 0; ch < numChannels; ch++) {
-          const chData = masterAudioBuffer.getChannelData(ch);
+        const planar = new Float32Array(count * audioChannels);
+        for (let ch = 0; ch < audioChannels; ch++) {
+          const chData = audioBuffer.getChannelData(ch);
           planar.set(chData.subarray(offset, offset + count), ch * count);
         }
 
         const audioData = new AudioData({
           format: 'f32-planar',
           sampleRate: sr,
-          numberOfChannels: numChannels,
+          numberOfChannels: audioChannels,
           numberOfFrames: count,
           timestamp: Math.round((offset / sr) * 1_000_000),
           data: planar,
         });
         try {
-          audioEncoder.encode(audioData);
+          if (audioEncoder.state === 'configured' && !signal.aborted && !fatalError) {
+            audioEncoder.encode(audioData);
+          }
         } finally {
           audioData.close();
         }
@@ -907,80 +1067,92 @@ async function encodeWithWebCodecsPlan(
     }
 
     // 2. Encode deterministic 30fps video frames faster than real-time
-    const totalFrames = Math.max(1, Math.ceil(totalDuration * EXPORT_FPS));
-    const frameDurationUs = Math.round(1_000_000 / EXPORT_FPS);
+    const totalFrames = Math.max(1, Math.ceil(totalDuration * dims.fps));
+    const frameDurationUs = Math.round(1_000_000 / dims.fps);
     let lastProgressPerf = 0;
     let lastYieldPerf = performance.now();
 
-    setClawatarExportMode(
-      Boolean(sTemplate.presenterEnabled && sTemplate.presenterStyle === 'clawatar3d')
-    );
+    const useClawatar =
+      !renderFrameOverride &&
+      Boolean(sTemplate.presenterEnabled && sTemplate.presenterStyle === 'clawatar3d');
+    setClawatarExportMode(useClawatar);
     try {
-    for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
-      if (signal.aborted) throw new Error('تم إلغاء التصدير.');
-      if (fatalError) throw fatalError;
-
-      const waitStart = performance.now();
-      while (videoEncoder.encodeQueueSize > 5) {
+      for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
         if (signal.aborted) throw new Error('تم إلغاء التصدير.');
         if (fatalError) throw fatalError;
-        if (performance.now() - waitStart > 8000) {
-          throw new Error('توقف مشفر الفيديو عن الاستجابة.');
+
+        const waitStart = performance.now();
+        while (videoEncoder.encodeQueueSize > 5) {
+          if (signal.aborted) throw new Error('تم إلغاء التصدير.');
+          if (fatalError) throw fatalError;
+          if (performance.now() - waitStart > 10_000) {
+            throw new Error('توقف مشفر الفيديو عن الاستجابة.');
+          }
+          await sleepMs(10);
         }
-        await sleepMs(10);
-      }
 
-      const frameTime = Math.min(totalDuration, frameIdx / EXPORT_FPS);
-      if (sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
-        await seekAiPresenterVideoForExportFrame(frameTime, sSlides, sTemplate, timing, sAudio);
-      }
-      if (sTemplate.presenterEnabled && sTemplate.presenterStyle === 'clawatar3d') {
-        await stepClawatarAtGlobalTime(frameTime, 1 / EXPORT_FPS, sSlides, sTemplate, timing, sAudio);
-      }
-      renderQuizFrame(renderCtx, frameTime, sSlides, sTemplate, timing, sAudio, false);
+        const frameTime = Math.min(totalDuration, frameIdx / dims.fps);
+        if (renderFrameOverride) {
+          renderFrameOverride(renderCtx, frameTime);
+        } else {
+          if (sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
+            await seekAiPresenterVideoForExportFrame(frameTime, sSlides, sTemplate, timing, sAudio);
+          }
+          if (useClawatar) {
+            await stepClawatarAtGlobalTime(frameTime, 1 / dims.fps, sSlides, sTemplate, timing, sAudio);
+          }
+          renderQuizFrame(renderCtx, frameTime, sSlides, sTemplate, timing, sAudio, false);
+        }
 
-      if (needsDownscale) {
-        outputCtx.drawImage(renderCanvas, 0, 0, dims.width, dims.height);
-      }
-      if (frameIdx % 2 === 0 || frameIdx === totalFrames - 1) {
-        drawScaledPreview(outputCanvas, getPreviewCanvas?.());
-      }
+        if (needsDownscale) {
+          outputCtx.drawImage(renderCanvas, 0, 0, dims.width, dims.height);
+        }
+        if (frameIdx % 2 === 0 || frameIdx === totalFrames - 1) {
+          drawScaledPreview(outputCanvas, getPreviewCanvas?.());
+        }
 
-      const timestampUs = Math.round((frameIdx / EXPORT_FPS) * 1_000_000);
-      const videoFrame = new VideoFrame(outputCanvas, {
-        timestamp: timestampUs,
-        duration: frameDurationUs,
-      });
-      try {
-        videoEncoder.encode(videoFrame, { keyFrame: frameIdx % 60 === 0 });
-      } finally {
-        videoFrame.close();
-      }
-
-      if (frameIdx > 0 && frameIdx % 900 === 0) {
-        pruneRendererCaches();
-      }
-
-      const nowPerf = performance.now();
-      if (frameIdx === totalFrames - 1 || nowPerf - lastProgressPerf >= 110) {
-        lastProgressPerf = nowPerf;
-        const pctRatio = (frameIdx + 1) / totalFrames;
-        onProgress({
-          progress: 0.05 + 0.87 * pctRatio,
-          currentTime: frameTime,
-          totalDuration,
-          statusText: `جارٍ تصدير الفيديو فائق السرعة (${Math.round(pctRatio * 100)}%)`,
+        const timestampUs = Math.round((frameIdx / dims.fps) * 1_000_000);
+        const videoFrame = new VideoFrame(outputCanvas, {
+          timestamp: timestampUs,
+          duration: frameDurationUs,
         });
-      }
+        try {
+          if (videoEncoder.state === 'configured' && !signal.aborted && !fatalError) {
+            videoEncoder.encode(videoFrame, { keyFrame: frameIdx % (dims.fps * 2) === 0 });
+          }
+        } finally {
+          videoFrame.close();
+        }
 
-      if (nowPerf - lastYieldPerf >= 16) {
-        lastYieldPerf = performance.now();
-        await sleepMs(0);
+        if (frameIdx > 0 && frameIdx % 900 === 0) {
+          pruneRendererCaches();
+        }
+
+        const nowPerf = performance.now();
+        if (frameIdx === totalFrames - 1 || nowPerf - lastProgressPerf >= 110) {
+          lastProgressPerf = nowPerf;
+          const pctRatio = (frameIdx + 1) / totalFrames;
+          onProgress({
+            progress: 0.05 + 0.87 * pctRatio,
+            currentTime: frameTime,
+            totalDuration,
+            statusText: `جارٍ تصدير الفيديو فائق السرعة (${Math.round(pctRatio * 100)}%)`,
+            stage: 'rendering',
+            engineLabel,
+            fallbackNotice: fallbackReason,
+          });
+        }
+
+        if (nowPerf - lastYieldPerf >= 16) {
+          lastYieldPerf = performance.now();
+          await sleepMs(0);
+        }
       }
-    }
     } finally {
-      setClawatarExportMode(false);
-      restoreClawatarPreviewSize();
+      if (useClawatar) {
+        setClawatarExportMode(false);
+        restoreClawatarPreviewSize();
+      }
     }
 
     onProgress({
@@ -988,25 +1160,35 @@ async function encodeWithWebCodecsPlan(
       currentTime: totalDuration,
       totalDuration,
       statusText: 'جارٍ حفظ وتجميع ملف الفيديو النهائي...',
+      stage: 'finalizing',
+      engineLabel,
+      fallbackNotice: fallbackReason,
     });
 
-    const flushAll = Promise.all([
-      videoEncoder.flush(),
-      audioEncoder ? audioEncoder.flush() : Promise.resolve(),
-    ]);
+    const flushTasks: Promise<void>[] = [];
+    if (videoEncoder.state === 'configured') {
+      flushTasks.push(videoEncoder.flush());
+    }
+    if (audioEncoder && audioEncoder.state === 'configured') {
+      flushTasks.push(audioEncoder.flush());
+    }
+    const flushTimeoutMs = Math.max(20_000, Math.min(45_000, Math.round(totalDuration * 150)));
     await Promise.race([
-      flushAll,
+      Promise.all(flushTasks),
       new Promise<never>((_, reject) => {
         window.setTimeout(
           () => reject(new Error('انتهت مهلة إتمام ترميز الفيديو.')),
-          45_000
+          flushTimeoutMs
         );
       }),
     ]);
 
     if (fatalError) throw fatalError;
     if (videoChunksEmitted === 0) {
-      throw new Error('لم يصدر مشفر الفيديو أي إطارات.');
+      throw new Error('لم يصدر مشفر الفيديو أي إطارات صالحة.');
+    }
+    if (hasAudio && audioChunksEmitted === 0) {
+      throw new Error('لم يصدر مشفر الصوت أي بيانات صوتية.');
     }
 
     if (mp4Muxer && mp4Target) {
@@ -1019,6 +1201,17 @@ async function encodeWithWebCodecsPlan(
         blob,
         mimeType: 'video/mp4',
         extension: 'mp4',
+        engine: 'webcodecs',
+        engineLabel,
+        codecLabel: plan.codecLabel,
+        width: dims.width,
+        height: dims.height,
+        fps: dims.fps,
+        qualityTier,
+        hasAudio,
+        usedFallback,
+        fallbackReason,
+        durationSec: totalDuration,
       };
     }
 
@@ -1032,11 +1225,23 @@ async function encodeWithWebCodecsPlan(
         blob,
         mimeType: 'video/webm',
         extension: 'webm',
+        engine: 'webcodecs',
+        engineLabel,
+        codecLabel: plan.codecLabel,
+        width: dims.width,
+        height: dims.height,
+        fps: dims.fps,
+        qualityTier,
+        hasAudio,
+        usedFallback,
+        fallbackReason,
+        durationSec: totalDuration,
       };
     }
 
     throw new Error('تعذر تهيئة حاوية الفيديو.');
   } finally {
+    encodersClosed = true;
     try {
       if (videoEncoder.state !== 'closed') {
         videoEncoder.close();
@@ -1053,6 +1258,14 @@ async function encodeWithWebCodecsPlan(
         // ignore
       }
     }
+    mp4Muxer = null;
+    webmMuxer = null;
+    mp4Target = null;
+    webmTarget = null;
+    if (needsDownscale) {
+      releaseCanvas(outputCanvas);
+    }
+    releaseCanvas(renderCanvas);
   }
 }
 
@@ -1215,6 +1428,7 @@ async function exportQuizVideoCore(
   const { width: baseWidth, height: baseHeight } = getCanvasDimensions(template);
   const formatPref: ExportFormatPreference = options?.formatPreference ?? 'auto';
   const resPref: ExportResolutionPreference = options?.resolutionPreference ?? 'auto';
+  const qualityTier: ExportQualityTier = options?.qualityTier ?? 'balanced';
   const includeAudio = options?.includeAudio !== false;
   const getPreviewCanvas = options?.getPreviewCanvas;
 
@@ -1223,9 +1437,12 @@ async function exportQuizVideoCore(
     currentTime: 0,
     totalDuration: getTotalDuration(slides, timing, audio, template) || 1,
     statusText: 'جارٍ تجهيز الخطوط والقالب وفحص أطوال الأصوات...',
+    stage: 'preparing',
+    engineLabel: 'جاري الفحص...',
   });
 
-  await Promise.all([
+  const [capabilities] = await Promise.all([
+    probeExportCapabilities(),
     ensureQuizFontsLoaded(template.fontFamily),
     preloadTemplateBackground(template, slides),
     preloadTimerVideo(),
@@ -1283,6 +1500,8 @@ async function exportQuizVideoCore(
       currentTime: 0,
       totalDuration,
       statusText: 'جارٍ معالجة ودمج المسار الصوتي بدقة...',
+      stage: 'preparing',
+      engineLabel: 'تحضير الصوت',
     });
 
     try {
@@ -1300,17 +1519,23 @@ async function exportQuizVideoCore(
     checkAborted();
   }
 
-  const dimensionPlans = resolveDimensionPlans(baseWidth, baseHeight, resPref);
+  const dimensionPlans = resolveExportDimensionPlans(
+    baseWidth,
+    baseHeight,
+    resPref,
+    qualityTier,
+    capabilities
+  );
   let lastErr: unknown = null;
+  let webCodecsFailureNote: string | undefined;
 
   // ============================================================================
   // TIER 1: Offline WebCodecs Engine (MP4 / WebM) — immune to suspended AudioContext,
   // compositor throttling, and captureStream drops, and exports 3x-10x faster.
   // ============================================================================
   const canTryWebCodecs =
-    typeof VideoEncoder !== 'undefined' &&
-    typeof VideoFrame !== 'undefined' &&
-    (!includeAudio || (masterAudioBuffer !== null && typeof AudioEncoder !== 'undefined'));
+    capabilities.hasWebCodecsVideo &&
+    (!includeAudio || (masterAudioBuffer !== null && capabilities.hasWebCodecsAudio));
 
   if (canTryWebCodecs) {
     const containerOrder: Array<'mp4' | 'webm'> =
@@ -1318,9 +1543,15 @@ async function exportQuizVideoCore(
         ? ['webm', 'mp4']
         : formatPref === 'mp4'
           ? ['mp4', 'webm']
-          : ['mp4', 'webm'];
+          : capabilities.isApple || capabilities.supportsMp4WebCodecs
+            ? ['mp4', 'webm']
+            : ['webm', 'mp4'];
 
-    for (const dims of dimensionPlans) {
+    const primaryResLabel = dimensionPlans[0]?.label;
+    const primaryFormat = containerOrder[0];
+
+    for (let dIdx = 0; dIdx < dimensionPlans.length; dIdx++) {
+      const dims = dimensionPlans[dIdx];
       checkAborted();
       const plans = await probeWebCodecsPlans(
         containerOrder,
@@ -1332,13 +1563,32 @@ async function exportQuizVideoCore(
       for (let i = 0; i < plans.length; i++) {
         checkAborted();
         const plan = plans[i];
+        const switchedFormat = formatPref !== 'auto' && plan.container !== formatPref;
+        const switchedRes = resPref !== 'auto' && dims.label !== resPref;
+        const isRetryPlan = i > 0 || dIdx > 0;
+        let fallbackReason: string | undefined;
+        if (switchedFormat && switchedRes) {
+          fallbackReason = `تم التحويل إلى ${plan.container.toUpperCase()} بدقة ${dims.label} لتوافق الجهاز.`;
+        } else if (switchedFormat) {
+          fallbackReason = `تم التحويل إلى صيغة ${plan.container.toUpperCase()} لعدم توفر ترميز ${formatPref.toUpperCase()} على الجهاز.`;
+        } else if (switchedRes) {
+          fallbackReason = `تم خفض الدقة إلى ${dims.label} لضمان استقرار الترميز على الجهاز.`;
+        } else if (isRetryPlan && plan.container !== primaryFormat) {
+          fallbackReason = `تم استخدام حاوية ${plan.container.toUpperCase()} البديلة لضمان التوافق.`;
+        } else if (isRetryPlan && dims.label !== primaryResLabel) {
+          fallbackReason = `تم استخدام دقة ${dims.label} البديلة بعد تعذر الدقة الأعلى.`;
+        }
+
         try {
-          if (i > 0 || dims.label !== dimensionPlans[0].label) {
+          if (isRetryPlan) {
             onProgress({
               progress: 0.04,
               currentTime: 0,
               totalDuration,
               statusText: `جارٍ المحاولة بدقة ${dims.label} (${plan.container.toUpperCase()})...`,
+              stage: 'preparing',
+              engineLabel: `WebCodecs · ${plan.container.toUpperCase()} (${dims.label})`,
+              fallbackNotice: fallbackReason,
             });
           }
           return await encodeWithWebCodecsPlan(
@@ -1346,12 +1596,14 @@ async function exportQuizVideoCore(
             baseWidth,
             baseHeight,
             dims,
+            qualityTier,
+            Boolean(fallbackReason),
+            fallbackReason,
             totalDuration,
             sSlides,
             sTemplate,
             timing,
             sAudio,
-            masterAudioBuffer,
             onProgress,
             signal,
             getPreviewCanvas
@@ -1359,26 +1611,121 @@ async function exportQuizVideoCore(
         } catch (err) {
           if (signal.aborted) throw err;
           lastErr = err;
+          webCodecsFailureNote = 'تعذر إكمال التصدير السريع، تم التحويل إلى المسجل الاحتياطي.';
         }
       }
     }
+  } else if (!capabilities.hasWebCodecsVideo) {
+    webCodecsFailureNote = 'المتصفح لا يدعم WebCodecs، تم استخدام مسجل MediaRecorder الاحتياطي.';
+  } else if (includeAudio && masterAudioBuffer === null) {
+    webCodecsFailureNote = 'تم استخدام مسجل MediaRecorder الاحتياطي لمعالجة الصوت.';
   }
+
+  return await runMediaRecorderFallbackPipeline({
+    baseWidth,
+    baseHeight,
+    dimensionPlans,
+    formatPref,
+    qualityTier,
+    includeAudio,
+    totalDuration,
+    sharedAudioCtx,
+    masterAudioBuffer,
+    sAudio,
+    timing,
+    sTemplate,
+    sSlides,
+    webCodecsFailureNote,
+    initialErr: lastErr,
+    onProgress,
+    signal,
+    getPreviewCanvas,
+  });
+}
+
+interface FallbackRecorderInput {
+  baseWidth: number;
+  baseHeight: number;
+  dimensionPlans: DimensionsPlan[];
+  formatPref: ExportFormatPreference;
+  qualityTier: ExportQualityTier;
+  includeAudio: boolean;
+  totalDuration: number;
+  sharedAudioCtx: AudioContext | null;
+  masterAudioBuffer: AudioBuffer | null;
+  sAudio: AudioSettings;
+  timing: TimingSettings;
+  sTemplate: TemplateSettings;
+  sSlides: QuestionSlide[];
+  storyProject?: QuizProject;
+  renderFrame?: (ctx: CanvasRenderingContext2D, frameTime: number) => void;
+  webCodecsFailureNote?: string;
+  initialErr?: unknown;
+  onProgress: (p: ExportProgress) => void;
+  signal: AbortSignal;
+  getPreviewCanvas?: () => HTMLCanvasElement | null;
+}
+
+async function runMediaRecorderFallbackPipeline(
+  input: FallbackRecorderInput
+): Promise<ExportResult> {
+  const {
+    baseWidth,
+    baseHeight,
+    dimensionPlans,
+    formatPref,
+    qualityTier,
+    includeAudio,
+    totalDuration,
+    sharedAudioCtx,
+    masterAudioBuffer,
+    sAudio,
+    timing,
+    sTemplate,
+    sSlides,
+    storyProject,
+    renderFrame,
+    webCodecsFailureNote,
+    initialErr,
+    onProgress,
+    signal,
+    getPreviewCanvas,
+  } = input;
+
+  const checkAborted = () => {
+    if (signal.aborted) {
+      throw new Error('تم إلغاء التصدير.');
+    }
+  };
 
   // ============================================================================
   // TIER 2: Hardened MediaRecorder Fallback (for browsers without WebCodecs)
   // ============================================================================
   if (typeof MediaRecorder === 'undefined') {
-    throw lastErr instanceof Error
-      ? lastErr
+    throw initialErr instanceof Error
+      ? initialErr
       : new Error('متصفحك الحالي لا يدعم تصدير الفيديو (WebCodecs أو MediaRecorder).');
   }
 
-  const fallbackPlan =
-    includeAudio && !masterAudioBuffer
-      ? buildScheduledAudioPlan(sSlides, timing, sAudio, sTemplate, totalDuration)
-      : { events: [], speechIntervals: [] };
+  let lastErr: unknown = initialErr ?? null;
 
-  const mimeCandidates = getPreferredMimeTypes(formatPref);
+  const quizPlan =
+    !storyProject && includeAudio && !masterAudioBuffer
+      ? buildScheduledAudioPlan(sSlides, timing, sAudio, sTemplate, totalDuration)
+      : {
+          events: [] as ScheduledTimelineAudio[],
+          speechIntervals: [] as Array<{ start: number; end: number }>,
+        };
+  const storyPlan =
+    storyProject && includeAudio && !masterAudioBuffer
+      ? buildStoryScheduledAudioPlan(storyProject, totalDuration)
+      : {
+          events: [] as ScheduledStoryAudio[],
+          speechIntervals: [] as Array<{ start: number; end: number }>,
+        };
+  const speechIntervals = storyProject ? storyPlan.speechIntervals : quizPlan.speechIntervals;
+
+  const mimeCandidates = getPreferredMediaRecorderMimeTypes(formatPref);
 
   const checkAudioClockRunning = async (ctx: AudioContext | null): Promise<boolean> => {
     if (!ctx) return false;
@@ -1394,10 +1741,12 @@ async function exportQuizVideoCore(
   const runRecorderAttempt = async (
     candidate: MimeCandidate,
     dims: DimensionsPlan,
-    withAudioTrack: boolean
+    withAudioTrack: boolean,
+    fallbackReason?: string
   ): Promise<ExportResult> => {
     checkAborted();
 
+    const engineLabel = `MediaRecorder · ${candidate.extension.toUpperCase()} (${dims.label})`;
     const audioIsLive = withAudioTrack ? await checkAudioClockRunning(sharedAudioCtx) : false;
     // Never attach a dead suspended AudioContext stream to MediaRecorder — it freezes muxing at ~1%!
     const attachAudio = Boolean(withAudioTrack && sharedAudioCtx && audioIsLive);
@@ -1407,6 +1756,7 @@ async function exportQuizVideoCore(
     renderCanvas.height = baseHeight;
     const renderCtx = renderCanvas.getContext('2d', { alpha: false });
     if (!renderCtx) {
+      releaseCanvas(renderCanvas);
       throw new Error('تعذر تهيئة محرك الرسم على هذا المتصفح.');
     }
     renderCtx.imageSmoothingEnabled = true;
@@ -1433,7 +1783,8 @@ async function exportQuizVideoCore(
       ? captureCanvas.getContext('2d', { alpha: false })
       : renderCtx;
     if (!captureCtx) {
-      captureCanvas.remove();
+      releaseCanvas(captureCanvas, true);
+      if (needsDownscale) releaseCanvas(renderCanvas);
       throw new Error('تعذر تهيئة محرك الالتقاط.');
     }
     captureCtx.imageSmoothingEnabled = true;
@@ -1457,7 +1808,7 @@ async function exportQuizVideoCore(
       }
     }
 
-    const canvasStream = captureCanvas.captureStream(EXPORT_FPS);
+    const canvasStream = captureCanvas.captureStream(dims.fps);
     const audioTracks = audioDest ? audioDest.stream.getAudioTracks() : [];
     const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
     if (attachAudio && audioTracks.length > 0) {
@@ -1474,7 +1825,18 @@ async function exportQuizVideoCore(
       if (candidate.mimeType) {
         opts.mimeType = candidate.mimeType;
       }
-      activeRecorder = new MediaRecorder(combinedStream, opts);
+      try {
+        activeRecorder = new MediaRecorder(combinedStream, opts);
+      } catch {
+        try {
+          activeRecorder = new MediaRecorder(
+            combinedStream,
+            candidate.mimeType ? { mimeType: candidate.mimeType } : undefined
+          );
+        } catch {
+          activeRecorder = new MediaRecorder(combinedStream);
+        }
+      }
     } catch (err) {
       combinedStream.getTracks().forEach((t) => t.stop());
       canvasStream.getTracks().forEach((t) => t.stop());
@@ -1485,7 +1847,8 @@ async function exportQuizVideoCore(
       } catch {
         // ignore
       }
-      captureCanvas.remove();
+      releaseCanvas(captureCanvas, true);
+      if (needsDownscale) releaseCanvas(renderCanvas);
       throw err instanceof Error ? err : new Error('تعذر بدء مسجل الفيديو.');
     }
 
@@ -1502,7 +1865,7 @@ async function exportQuizVideoCore(
     let ambientSource: AudioBufferSourceNode | null = null;
     let masterSource: AudioBufferSourceNode | null = null;
 
-    if (sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
+    if (!renderFrame && sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
       await prepareAiPresenterPlaybackAt(0, sSlides, sTemplate, timing, sAudio);
     }
 
@@ -1574,8 +1937,13 @@ async function exportQuizVideoCore(
           void wakeLock.release().catch(() => undefined);
           wakeLock = null;
         }
-        pauseAllCachedAiPresenterVideos();
-        captureCanvas.remove();
+        if (!renderFrame) {
+          pauseAllCachedAiPresenterVideos();
+        }
+        releaseCanvas(captureCanvas, true);
+        if (needsDownscale) {
+          releaseCanvas(renderCanvas);
+        }
       };
 
       const finishSuccess = () => {
@@ -1583,18 +1951,35 @@ async function exportQuizVideoCore(
         settled = true;
         signal.removeEventListener('abort', onAbort);
         cleanup();
-        if (signal.aborted) return;
+        if (signal.aborted) {
+          chunks.length = 0;
+          reject(new Error('تم إلغاء التصدير.'));
+          return;
+        }
         const finalType =
           activeRecorder.mimeType || candidate.mimeType || `video/${candidate.extension}`;
         const blob = new Blob(chunks, { type: finalType });
+        chunks.length = 0;
         if (blob.size < 512) {
           reject(new Error('نتج عن التسجيل ملف فيديو فارغ.'));
           return;
         }
+        const ext: 'mp4' | 'webm' = finalType.includes('mp4') ? 'mp4' : 'webm';
         resolve({
           blob,
           mimeType: finalType,
-          extension: finalType.includes('mp4') ? 'mp4' : 'webm',
+          extension: ext,
+          engine: 'mediarecorder',
+          engineLabel,
+          codecLabel: finalType,
+          width: dims.width,
+          height: dims.height,
+          fps: dims.fps,
+          qualityTier,
+          hasAudio: attachAudio,
+          usedFallback: true,
+          fallbackReason: fallbackReason ?? webCodecsFailureNote,
+          durationSec: totalDuration,
         });
       };
 
@@ -1609,6 +1994,7 @@ async function exportQuizVideoCore(
         } catch {
           // ignore
         }
+        chunks.length = 0;
         cleanup();
         reject(new Error(msg));
       };
@@ -1628,10 +2014,14 @@ async function exportQuizVideoCore(
       };
 
       const renderToCapture = (t: number) => {
-        if (sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
-          syncAiPresenterPreviewVideo(t, t > 0, sSlides, sTemplate, timing, sAudio, true, true);
+        if (renderFrame) {
+          renderFrame(renderCtx, t);
+        } else {
+          if (sTemplate.aiPresenter?.enabled && sTemplate.aiPresenter?.mediaKey) {
+            syncAiPresenterPreviewVideo(t, t > 0, sSlides, sTemplate, timing, sAudio, true, true);
+          }
+          renderQuizFrame(renderCtx, t, sSlides, sTemplate, timing, sAudio, false);
         }
-        renderQuizFrame(renderCtx, t, sSlides, sTemplate, timing, sAudio, false);
         if (needsDownscale) {
           captureCtx.drawImage(renderCanvas, 0, 0, dims.width, dims.height);
         }
@@ -1650,17 +2040,88 @@ async function exportQuizVideoCore(
 
       const scheduleFallbackAudioLookahead = (horizonTime: number) => {
         if (!attachAudio || !sharedAudioCtx || !audioDest || masterAudioBuffer) return;
+
+        if (storyProject) {
+          while (
+            nextAudioIdx < storyPlan.events.length &&
+            storyPlan.events[nextAudioIdx].time <= horizonTime
+          ) {
+            const item = storyPlan.events[nextAudioIdx];
+            nextAudioIdx += 1;
+            const when = Math.max(sharedAudioCtx.currentTime, audioStartTime + item.time);
+            if (item.type === 'introHook') {
+              const hookSfx = storyProject.template.introHookSfx ?? 'whoosh';
+              const hasHookVoice = Boolean(storyProject.template.introHookAudio?.dataUrl);
+              if (hookSfx && hookSfx !== 'none') {
+                soundEngine.playBuiltInSfx(
+                  hookSfx,
+                  hasHookVoice ? 0.4 : 0.65,
+                  sharedAudioCtx,
+                  audioDest,
+                  when,
+                  false,
+                  1.6,
+                  hasHookVoice ? Math.min(0.28, item.maxDuration ?? 0.28) : item.maxDuration
+                );
+              }
+              if (storyProject.template.introHookAudio?.dataUrl) {
+                void soundEngine.playClip(
+                  storyProject.template.introHookAudio,
+                  1,
+                  audioDest,
+                  sharedAudioCtx,
+                  when,
+                  'voice',
+                  item.maxDuration
+                );
+              }
+            } else if (item.type === 'sceneEnter') {
+              soundEngine.playBuiltInSfx(
+                'whoosh',
+                0.32,
+                sharedAudioCtx,
+                audioDest,
+                when,
+                false,
+                1.0,
+                0.28
+              );
+            } else if (item.type === 'dialogueLine') {
+              const scene = storyProject.storyScenes?.[item.sceneIndex];
+              const line = scene?.lines?.[item.lineIndex ?? 0];
+              if (line?.voiceClip?.dataUrl) {
+                void soundEngine.playClip(
+                  line.voiceClip,
+                  1,
+                  audioDest,
+                  sharedAudioCtx,
+                  when,
+                  'voice',
+                  item.maxDuration
+                );
+              }
+            }
+          }
+          return;
+        }
+
         while (
-          nextAudioIdx < fallbackPlan.events.length &&
-          fallbackPlan.events[nextAudioIdx].time <= horizonTime
+          nextAudioIdx < quizPlan.events.length &&
+          quizPlan.events[nextAudioIdx].time <= horizonTime
         ) {
-          const item = fallbackPlan.events[nextAudioIdx];
+          const item = quizPlan.events[nextAudioIdx];
           nextAudioIdx += 1;
           const when = Math.max(sharedAudioCtx.currentTime, audioStartTime + item.time);
           const ev = item.event;
           const slide = sSlides[ev.slideIndex];
           const maxDur = item.maxDuration;
-          const aiOwnsVoice = isTimeCoveredByAiPresenterAudio(item.time, sSlides, sTemplate, timing, sAudio);
+          const aiOwnsVoice = isTimeCoveredByAiPresenterAudio(
+            item.time,
+            sSlides,
+            sTemplate,
+            timing,
+            sAudio
+          );
 
           const voiceRate = getVoiceSpeedRate(timing);
           if (ev.type === 'introHook') {
@@ -1911,10 +2372,10 @@ async function exportQuizVideoCore(
               }
               bgSource = bgSrc;
               ambientSource = ambSrc;
-              if (timing.autoDuckMusic !== false && fallbackPlan.speechIntervals.length > 0) {
+              if (timing.autoDuckMusic !== false && speechIntervals.length > 0) {
                 soundEngine.scheduleBgDuckIntervals(
                   sharedAudioCtx,
-                  fallbackPlan.speechIntervals,
+                  speechIntervals,
                   audioStartTime,
                   timing.bgMusicDuckRatio ?? 0.22
                 );
@@ -1931,7 +2392,7 @@ async function exportQuizVideoCore(
           return;
         }
 
-        let nextSlotTime = 1 / EXPORT_FPS;
+        let nextSlotTime = 1 / dims.fps;
         let finishing = false;
         let forceWallClock = !attachAudio || !sharedAudioCtx || sharedAudioCtx.state !== 'running';
         let lastAudioSeen = sharedAudioCtx ? sharedAudioCtx.currentTime : 0;
@@ -1942,7 +2403,6 @@ async function exportQuizVideoCore(
           if (settled || finishing || cleanedUp) return;
           const nowP = performance.now();
           const isHidden = typeof document !== 'undefined' && document.hidden;
-          // Do not abort during screen-off / backgrounded state while Worker ticker is driving frames
           const renderStallLimitMs = isHidden ? 45_000 : 8_000;
           const chunkStallLimitMs = isHidden ? 45_000 : 9_000;
           if (nowP - lastRenderTickPerf > renderStallLimitMs) {
@@ -2008,11 +2468,14 @@ async function exportQuizVideoCore(
                 currentTime: elapsed,
                 totalDuration,
                 statusText: `جارٍ تسجيل الفيديو (${Math.round((elapsed / totalDuration) * 100)}%)`,
+                stage: 'rendering',
+                engineLabel,
+                fallbackNotice: fallbackReason ?? webCodecsFailureNote,
               });
             }
 
             while (nextSlotTime <= elapsed + 0.004) {
-              nextSlotTime += 1 / EXPORT_FPS;
+              nextSlotTime += 1 / dims.fps;
             }
           }
 
@@ -2047,7 +2510,7 @@ async function exportQuizVideoCore(
           timerId = window.setTimeout(stepFrame, msToNext);
         };
 
-        stopWorkerTicker = createWorkerTicker(Math.round(1000 / EXPORT_FPS), stepFrame);
+        stopWorkerTicker = createWorkerTicker(Math.round(1000 / dims.fps), stepFrame);
         rafId = requestAnimationFrame(stepFrame);
         timerId = window.setTimeout(stepFrame, 33);
       };
@@ -2071,21 +2534,28 @@ async function exportQuizVideoCore(
     });
   };
 
-  // Prefer 720p fallback in MediaRecorder if 1080p fails
-  for (const dims of dimensionPlans) {
+  for (let dIdx = 0; dIdx < dimensionPlans.length; dIdx++) {
+    const dims = dimensionPlans[dIdx];
     for (let i = 0; i < mimeCandidates.length; i++) {
       checkAborted();
       const cand = mimeCandidates[i];
+      const reason =
+        dIdx > 0
+          ? `تم التصدير عبر المسجل الاحتياطي بدقة ${dims.label} (${cand.extension.toUpperCase()}) لضمان التوافق.`
+          : webCodecsFailureNote;
       try {
-        if (i > 0 || dims.label !== dimensionPlans[0].label) {
+        if (i > 0 || dIdx > 0 || webCodecsFailureNote) {
           onProgress({
             progress: 0.04,
             currentTime: 0,
             totalDuration,
-            statusText: `جارٍ المحاولة بالمسجل البديل (${cand.extension.toUpperCase()} · ${dims.label})...`,
+            statusText: `جارٍ التسجيل بالمسجل الاحتياطي (${cand.extension.toUpperCase()} · ${dims.label})...`,
+            stage: 'rendering',
+            engineLabel: `MediaRecorder · ${cand.extension.toUpperCase()} (${dims.label})`,
+            fallbackNotice: reason,
           });
         }
-        return await runRecorderAttempt(cand, dims, includeAudio);
+        return await runRecorderAttempt(cand, dims, includeAudio, reason);
       } catch (err) {
         if (signal.aborted) throw err;
         lastErr = err;
@@ -2097,14 +2567,18 @@ async function exportQuizVideoCore(
     const safeDims = dimensionPlans[dimensionPlans.length - 1];
     for (const cand of mimeCandidates.slice(0, 2)) {
       checkAborted();
+      const reason = 'تعذر دمج مسار الصوت على هذا المتصفح، تم تصدير الفيديو بدون صوت لتجنب الفشل.';
       try {
         onProgress({
           progress: 0.04,
           currentTime: 0,
           totalDuration,
           statusText: 'تعذر دمج مسار الصوت على هذا المتصفح، جارٍ المحاولة بدون مسار صوتي...',
+          stage: 'rendering',
+          engineLabel: `MediaRecorder · ${cand.extension.toUpperCase()} (بدون صوت)`,
+          fallbackNotice: reason,
         });
-        return await runRecorderAttempt(cand, safeDims, false);
+        return await runRecorderAttempt(cand, safeDims, false, reason);
       } catch (err) {
         if (signal.aborted) throw err;
         lastErr = err;
@@ -2116,3 +2590,274 @@ async function exportQuizVideoCore(
     ? lastErr
     : new Error('تعذر تصدير الفيديو على هذا المتصفح. جرّب دقة 720p أو صيغة WebM.');
 }
+
+async function exportStoryVideoCore(
+  project: QuizProject,
+  onProgress: (p: ExportProgress) => void,
+  signal: AbortSignal,
+  options?: ExportVideoOptions
+): Promise<ExportResult> {
+  const scenes = project.storyScenes ?? [];
+  if (scenes.length === 0) {
+    throw new Error('لا توجد مشاهد قصة صالحة للتصدير.');
+  }
+
+  const checkAborted = () => {
+    if (signal.aborted) {
+      throw new Error('تم إلغاء التصدير.');
+    }
+  };
+  checkAborted();
+
+  const baseTemplate = project.template;
+  const { width: baseWidth, height: baseHeight } = getCanvasDimensions(baseTemplate);
+  const formatPref: ExportFormatPreference = options?.formatPreference ?? 'auto';
+  const resPref: ExportResolutionPreference = options?.resolutionPreference ?? 'auto';
+  const qualityTier: ExportQualityTier = options?.qualityTier ?? 'balanced';
+  const includeAudio = options?.includeAudio !== false;
+  const getPreviewCanvas = options?.getPreviewCanvas;
+
+  const estDuration =
+    getStoryTotalDuration(scenes, project.timing, project.storySettings, baseTemplate) || 1;
+  onProgress({
+    progress: 0.01,
+    currentTime: 0,
+    totalDuration: estDuration,
+    statusText: 'جارٍ تحميل شخصيات 3D وخلفيات المشاهد والخطوط...',
+    stage: 'preparing',
+    engineLabel: 'جاري الفحص...',
+  });
+
+  const [capabilities] = await Promise.all([
+    probeExportCapabilities(),
+    ensureQuizFontsLoaded(baseTemplate.fontFamily),
+    preloadStoryAssets(project),
+  ]);
+  checkAborted();
+
+  let sharedAudioCtx: AudioContext | null = null;
+  try {
+    sharedAudioCtx = soundEngine.getContext();
+  } catch {
+    sharedAudioCtx = null;
+  }
+  if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+    await Promise.race([
+      sharedAudioCtx.resume().catch(() => undefined),
+      sleepMs(400),
+    ]);
+  }
+  checkAborted();
+
+  const syncedProject = await Promise.race([
+    soundEngine.syncStoryAudioDurations(project, sharedAudioCtx ?? undefined),
+    new Promise<QuizProject>((resolve) => {
+      window.setTimeout(() => resolve(project), 8000);
+    }),
+  ]);
+  checkAborted();
+
+  const sScenes = syncedProject.storyScenes ?? [];
+  const totalDuration = getStoryTotalDuration(
+    sScenes,
+    syncedProject.timing,
+    syncedProject.storySettings,
+    syncedProject.template
+  );
+  if (totalDuration <= 0) {
+    throw new Error('لا توجد مشاهد قصة صالحة للتصدير.');
+  }
+
+  let masterAudioBuffer: AudioBuffer | null = null;
+  if (includeAudio) {
+    onProgress({
+      progress: 0.03,
+      currentTime: 0,
+      totalDuration,
+      statusText: 'جارٍ دمج أصوات الشخصيات والموسيقى التصويرية...',
+      stage: 'preparing',
+      engineLabel: 'تحضير الصوت',
+    });
+    try {
+      const rendered = await soundEngine.renderOfflineStoryExportMix(syncedProject, 48000);
+      masterAudioBuffer = rendered?.buffer ?? null;
+    } catch {
+      masterAudioBuffer = null;
+    }
+    checkAborted();
+  }
+
+  const dimensionPlans = resolveExportDimensionPlans(
+    baseWidth,
+    baseHeight,
+    resPref,
+    qualityTier,
+    capabilities
+  );
+  let lastErr: unknown = null;
+  let webCodecsFailureNote: string | undefined;
+
+  const canTryWebCodecs =
+    capabilities.hasWebCodecsVideo &&
+    (!includeAudio || (masterAudioBuffer !== null && capabilities.hasWebCodecsAudio));
+
+  const renderStoryAtTime = (ctx: CanvasRenderingContext2D, t: number) => {
+    renderStoryFrame(ctx, t, syncedProject, false);
+  };
+
+  if (canTryWebCodecs) {
+    const containerOrder: Array<'mp4' | 'webm'> =
+      formatPref === 'webm'
+        ? ['webm', 'mp4']
+        : formatPref === 'mp4'
+          ? ['mp4', 'webm']
+          : capabilities.isApple || capabilities.supportsMp4WebCodecs
+            ? ['mp4', 'webm']
+            : ['webm', 'mp4'];
+
+    const primaryResLabel = dimensionPlans[0]?.label;
+    const primaryFormat = containerOrder[0];
+
+    for (let dIdx = 0; dIdx < dimensionPlans.length; dIdx++) {
+      const dims = dimensionPlans[dIdx];
+      checkAborted();
+      const plans = await probeWebCodecsPlans(
+        containerOrder,
+        dims,
+        masterAudioBuffer,
+        includeAudio
+      );
+
+      for (let i = 0; i < plans.length; i++) {
+        checkAborted();
+        const plan = plans[i];
+        const switchedFormat = formatPref !== 'auto' && plan.container !== formatPref;
+        const switchedRes = resPref !== 'auto' && dims.label !== resPref;
+        const isRetryPlan = i > 0 || dIdx > 0;
+        let fallbackReason: string | undefined;
+        if (switchedFormat && switchedRes) {
+          fallbackReason = `تم التحويل إلى ${plan.container.toUpperCase()} بدقة ${dims.label} لتوافق الجهاز.`;
+        } else if (switchedFormat) {
+          fallbackReason = `تم التحويل إلى صيغة ${plan.container.toUpperCase()} لعدم توفر ترميز ${formatPref.toUpperCase()} على الجهاز.`;
+        } else if (switchedRes) {
+          fallbackReason = `تم خفض الدقة إلى ${dims.label} لضمان استقرار الترميز على الجهاز.`;
+        } else if (isRetryPlan && plan.container !== primaryFormat) {
+          fallbackReason = `تم استخدام حاوية ${plan.container.toUpperCase()} البديلة لضمان التوافق.`;
+        } else if (isRetryPlan && dims.label !== primaryResLabel) {
+          fallbackReason = `تم استخدام دقة ${dims.label} البديلة بعد تعذر الدقة الأعلى.`;
+        }
+
+        try {
+          if (isRetryPlan) {
+            onProgress({
+              progress: 0.04,
+              currentTime: 0,
+              totalDuration,
+              statusText: `جارٍ المحاولة بدقة ${dims.label} (${plan.container.toUpperCase()})...`,
+              stage: 'preparing',
+              engineLabel: `WebCodecs · ${plan.container.toUpperCase()} (${dims.label})`,
+              fallbackNotice: fallbackReason,
+            });
+          }
+          return await encodeWithWebCodecsPlan(
+            plan,
+            baseWidth,
+            baseHeight,
+            dims,
+            qualityTier,
+            Boolean(fallbackReason),
+            fallbackReason,
+            totalDuration,
+            syncedProject.slides,
+            syncedProject.template,
+            syncedProject.timing,
+            syncedProject.audio,
+            onProgress,
+            signal,
+            getPreviewCanvas,
+            renderStoryAtTime
+          );
+        } catch (err) {
+          if (signal.aborted) throw err;
+          lastErr = err;
+          webCodecsFailureNote = 'تعذر إكمال التصدير السريع، تم التحويل إلى المسجل الاحتياطي.';
+        }
+      }
+    }
+  } else if (!capabilities.hasWebCodecsVideo) {
+    webCodecsFailureNote = 'المتصفح لا يدعم WebCodecs، تم استخدام مسجل MediaRecorder الاحتياطي.';
+  } else if (includeAudio && masterAudioBuffer === null) {
+    webCodecsFailureNote = 'تم استخدام مسجل MediaRecorder الاحتياطي لمعالجة الصوت.';
+  }
+
+  return await runMediaRecorderFallbackPipeline({
+    baseWidth,
+    baseHeight,
+    dimensionPlans,
+    formatPref,
+    qualityTier,
+    includeAudio,
+    totalDuration,
+    sharedAudioCtx,
+    masterAudioBuffer,
+    sAudio: syncedProject.audio,
+    timing: syncedProject.timing,
+    sTemplate: syncedProject.template,
+    sSlides: syncedProject.slides,
+    storyProject: syncedProject,
+    renderFrame: renderStoryAtTime,
+    webCodecsFailureNote,
+    initialErr: lastErr,
+    onProgress,
+    signal,
+    getPreviewCanvas,
+  });
+}
+
+export async function exportStoryVideo(
+  project: QuizProject,
+  onProgress: (p: ExportProgress) => void,
+  signal: AbortSignal,
+  options?: ExportVideoOptions
+): Promise<ExportResult> {
+  const scenes = project.storyScenes ?? [];
+  if (scenes.length === 0) {
+    throw new Error('لا توجد مشاهد قصة صالحة للتصدير.');
+  }
+
+  const bgTaskId = `story-export-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  let lastBgPct = 1;
+  beginBackgroundTask(bgTaskId, 'جارٍ تصدير فيديو القصة...', 1);
+  const emitProgress = (p: ExportProgress) => {
+    const pct = Math.max(0, Math.min(100, Math.round((p.progress || 0) * 100)));
+    if (pct !== lastBgPct) {
+      lastBgPct = pct;
+      updateBackgroundTaskProgress(bgTaskId, p.statusText || 'جارٍ تصدير فيديو القصة...', pct);
+    }
+    onProgress(p);
+  };
+
+  let succeeded = false;
+  try {
+    const result = await exportStoryVideoCore(project, emitProgress, signal, options);
+    succeeded = true;
+    return result;
+  } finally {
+    endBackgroundTask(
+      bgTaskId,
+      succeeded
+        ? {
+            title: 'اكتمل تصدير فيديو القصة',
+            body: 'أصبح فيديو القصة جاهزاً للحفظ أو النشر في استوديو كويز برو.',
+          }
+        : undefined
+    );
+  }
+}
+
+export const __exporterInternals = {
+  buildScheduledAudioPlan,
+  buildStoryScheduledAudioPlan,
+  resampleAudioBuffer,
+  DEFAULT_EXPORT_FPS,
+};

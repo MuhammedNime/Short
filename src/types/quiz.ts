@@ -1361,14 +1361,75 @@ export const VIRAL_GAME_OPTIONS: ViralGameMeta[] = [
   },
 ];
 
+export type StudioMode = 'quiz' | 'storyStudio';
+
+export type StoryCameraMotion = 'zoomIn' | 'zoomOut' | 'panLeft' | 'panRight' | 'breathing';
+export type StoryAtmosphere = 'none' | 'goldenDust' | 'starlight' | 'lanternGlow' | 'rain';
+export type StoryCharacterPosition = 'right' | 'left' | 'center';
+export type StoryCharacterExpression = 'calm' | 'happy' | 'serious' | 'surprised';
+export type StoryDialogueStyle = 'cinematicBar' | 'speechBubble' | 'subtitleMinimal';
+export type StoryPortraitFrameStyle = 'arch' | 'portraitCard' | 'circle' | 'roundedCine';
+
+export interface StoryCharacterProfile {
+  id: string;
+  name: string;
+  roleTitle: string;
+  avatarUrl: string;
+  voiceName: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+  accentColor: string;
+}
+
+export interface StoryDialogueLine {
+  id: string;
+  speakerId: string; // character profile id or 'wise_narrator'
+  position: StoryCharacterPosition;
+  expression: StoryCharacterExpression;
+  text: string;
+  durationSec?: number;
+  voiceClip?: SlideAudioClip;
+}
+
+export interface StoryScene {
+  id: string;
+  title: string;
+  locationId: string;
+  customLocationUrl?: string;
+  customLocationName?: string;
+  cameraMotion: StoryCameraMotion;
+  atmosphere: StoryAtmosphere;
+  sceneBannerText?: string;
+  characterIds: string[]; // up to 3 visible characters in the scene
+  lines: StoryDialogueLine[];
+  transition?: SlideTransitionStyle;
+}
+
+export interface StoryCinemaSettings {
+  dialogueStyle: StoryDialogueStyle;
+  showSceneHeader: boolean;
+  showCastNames: boolean;
+  showWaveform: boolean;
+  dimInactiveSpeakers: boolean;
+  portraitFrameStyle: StoryPortraitFrameStyle;
+  endMoralTitle: string;
+  endMoralSubtitle: string;
+  endCardDuration: number;
+  sceneTitleHold: number;
+  lineGap: number;
+}
+
 export interface QuizProject {
   id: string;
   name: string;
   workspaceType?: ProjectWorkspaceType;
   primaryGameType?: SlideType;
+  studioMode?: StudioMode;
   schemaVersion?: number;
   preferredAiVoice?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
   slides: QuestionSlide[];
+  storyTitle?: string;
+  storyCharacters?: StoryCharacterProfile[];
+  storyScenes?: StoryScene[];
+  storySettings?: StoryCinemaSettings;
   template: TemplateSettings;
   timing: TimingSettings;
   audio: AudioSettings;
@@ -6281,4 +6342,132 @@ export const HOOK_TEMPLATES: HookTemplatePreset[] = [
     accentColor: '#00B050',
   },
 ];
+
+export interface StoryLineSchedule {
+  lineIndex: number;
+  speakerId: string;
+  startTime: number;
+  endTime: number;
+  duration: number;
+}
+
+export interface StorySceneSchedule {
+  sceneIndex: number;
+  startTime: number;
+  endTime: number;
+  duration: number;
+  titleHold: number;
+  lines: StoryLineSchedule[];
+}
+
+export function estimateArabicReadingSec(text: string): number {
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  return Math.max(2.3, Math.min(8.5, 1.15 + words * 0.36));
+}
+
+export function computeStoryLineDuration(
+  line: StoryDialogueLine,
+  timing?: Pick<TimingSettings, 'autoSyncWithAudio' | 'audioEndGap'>,
+  storySettings?: Partial<StoryCinemaSettings>
+): number {
+  const auto = timing?.autoSyncWithAudio ?? true;
+  const gap = Math.max(0.05, storySettings?.lineGap ?? timing?.audioEndGap ?? 0.2);
+  const clipDur = line.voiceClip?.dataUrl ? line.voiceClip.duration ?? 0 : 0;
+  if (auto && clipDur > 0.1) {
+    return Math.max(0.7, clipDur + gap);
+  }
+  const explicit = Number(line.durationSec);
+  if (Number.isFinite(explicit) && explicit >= 0.8) {
+    return explicit;
+  }
+  return estimateArabicReadingSec(line.text || '');
+}
+
+export function computeStoryTimeline(
+  scenes: StoryScene[] | undefined,
+  timing: TimingSettings,
+  storySettings?: Partial<StoryCinemaSettings>,
+  template?: TemplateSettings
+): StorySceneSchedule[] {
+  const list = Array.isArray(scenes) ? scenes : [];
+  const schedules: StorySceneSchedule[] = [];
+  let cursor = getIntroHookDuration(template, timing);
+  const sceneGap = Math.max(0, timing?.transitionGap ?? 0.35);
+  const titleHold = Math.max(0, Math.min(2.0, storySettings?.sceneTitleHold ?? 0.35));
+
+  for (let sIdx = 0; sIdx < list.length; sIdx++) {
+    const scene = list[sIdx];
+    const sceneStart = cursor;
+    const lineSchedules: StoryLineSchedule[] = [];
+    let lineCursor = sceneStart + titleHold;
+    const lines = Array.isArray(scene.lines) ? scene.lines : [];
+
+    for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+      const line = lines[lIdx];
+      const dur = computeStoryLineDuration(line, timing, storySettings);
+      lineSchedules.push({
+        lineIndex: lIdx,
+        speakerId: line.speakerId || 'wise_narrator',
+        startTime: lineCursor,
+        endTime: lineCursor + dur,
+        duration: dur,
+      });
+      lineCursor += dur;
+    }
+
+    if (lineSchedules.length === 0) {
+      lineCursor += 2.5;
+    }
+
+    const sceneEnd = lineCursor + 0.15;
+    schedules.push({
+      sceneIndex: sIdx,
+      startTime: sceneStart,
+      endTime: sceneEnd,
+      duration: sceneEnd - sceneStart,
+      titleHold,
+      lines: lineSchedules,
+    });
+    cursor = sceneEnd + (sIdx < list.length - 1 ? sceneGap : 0);
+  }
+
+  return schedules;
+}
+
+export function getStoryContentDuration(
+  scenes: StoryScene[] | undefined,
+  timing: TimingSettings,
+  storySettings?: Partial<StoryCinemaSettings>,
+  template?: TemplateSettings
+): number {
+  const schedules = computeStoryTimeline(scenes, timing, storySettings, template);
+  if (schedules.length === 0) return 0;
+  return schedules[schedules.length - 1].endTime;
+}
+
+export function getStoryTotalDuration(
+  scenes: StoryScene[] | undefined,
+  timing: TimingSettings,
+  storySettings?: Partial<StoryCinemaSettings>,
+  template?: TemplateSettings
+): number {
+  const contentDur = getStoryContentDuration(scenes, timing, storySettings, template);
+  if (contentDur <= 0) return 0;
+  const endDur = template?.showEndCard
+    ? Math.max(1.2, Math.min(5.0, storySettings?.endCardDuration ?? 2.2))
+    : 0;
+  return contentDur + endDur;
+}
+
+export function getProjectTotalDuration(project: QuizProject): number {
+  if (project.studioMode === 'storyStudio') {
+    return getStoryTotalDuration(
+      project.storyScenes,
+      project.timing,
+      project.storySettings,
+      project.template
+    );
+  }
+  return getTotalDuration(project.slides, project.timing, project.audio, project.template);
+}
 

@@ -1,7 +1,7 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'com.quizpro.shortstudio2',
+  appId: 'com.quizpro.shortstudio3',
   appName: 'استوديو كويز برو',
   webDir: 'dist',
   server: {

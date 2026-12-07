@@ -27,7 +27,12 @@ import {
   Youtube,
 } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine';
+import {
+  ExportQualityTier,
+  formatExportErrorMessage,
+} from '../canvas/exportCapabilities';
 import { exportThumbnailJpg } from '../canvas/quizRenderer';
+import { exportStoryThumbnailJpg } from '../canvas/storyRenderer';
 import {
   ExportFormatPreference,
   ExportProgress,
@@ -35,6 +40,7 @@ import {
   ExportResult,
   exportQuizAudioOnly,
   exportQuizVideo,
+  exportStoryVideo,
 } from '../canvas/videoExporter';
 import { YoutubePublishKit, generateYoutubePublishKit } from '../services/aiClient';
 import {
@@ -50,6 +56,7 @@ import {
 import {
   QuizProject,
   computeProjectTimeline,
+  computeStoryTimeline,
   getActiveExportSlides,
   getCanvasDimensions,
 } from '../types/quiz';
@@ -168,6 +175,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
   const [scopeMode, setScopeMode] = useState<ExportScopeMode>('full');
   const [formatPref, setFormatPref] = useState<ExportFormatPreference>(initialExportPrefs.formatPref);
   const [resPref, setResPref] = useState<ExportResolutionPreference>(initialExportPrefs.resPref);
+  const [qualityTier, setQualityTier] = useState<ExportQualityTier>('balanced');
   const [selectedSlideIdx, setSelectedSlideIdx] = useState(0);
   const [status, setStatus] = useState<'idle' | 'rendering' | 'done' | 'error'>('idle');
   const [progress, setProgress] = useState<ExportProgress>({
@@ -242,7 +250,8 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
     mode: 'full' | 'single',
     slideIdx = 0,
     overrideFormat?: ExportFormatPreference,
-    overrideRes?: ExportResolutionPreference
+    overrideRes?: ExportResolutionPreference,
+    overrideQuality?: ExportQualityTier
   ) => {
     triggerHaptic('medium');
     try {
@@ -251,6 +260,13 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
       // ignore
     }
     const activeProject = projectRef.current;
+    const isStoryMode = activeProject.studioMode === 'storyStudio';
+    if (isStoryMode && (activeProject.storyScenes ?? []).length === 0) {
+      setErrorMsg('لا توجد مشاهد قصة صالحة للتصدير.');
+      setStatus('error');
+      return;
+    }
+
     if (abortRef.current) {
       abortRef.current.abort();
     }
@@ -265,9 +281,15 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
+    setThirdVideoUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setResult(null);
     setSecondResult(null);
     setSecondFileName('');
+    setThirdResult(null);
+    setThirdFileName('');
     setYtResult(null);
     setConfirmUploadOpen(false);
     setBatchDoneCount(0);
@@ -280,24 +302,39 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
         ? [activeProject.slides[slideIdx]]
         : getActiveExportSlides(activeProject.slides);
 
-    void exportQuizVideo(
-      targetSlides,
-      activeProject.template,
-      activeProject.timing,
-      activeProject.audio,
-      (p) => setProgress(p),
-      controller.signal,
-      {
-        formatPreference: overrideFormat ?? formatPref,
-        resolutionPreference: overrideRes ?? resPref,
-        getPreviewCanvas: () => livePreviewCanvasRef.current,
-      }
-    )
+    const exportOptions = {
+      formatPreference: overrideFormat ?? formatPref,
+      resolutionPreference: overrideRes ?? resPref,
+      qualityTier: overrideQuality ?? qualityTier,
+      getPreviewCanvas: () => livePreviewCanvasRef.current,
+    };
+
+    const exportTask = isStoryMode
+      ? exportStoryVideo(
+          activeProject,
+          (p) => setProgress(p),
+          controller.signal,
+          exportOptions
+        )
+      : exportQuizVideo(
+          targetSlides,
+          activeProject.template,
+          activeProject.timing,
+          activeProject.audio,
+          (p) => setProgress(p),
+          controller.signal,
+          exportOptions
+        );
+
+    void exportTask
       .then(async (res) => {
         if (controller.signal.aborted) return;
         const url = URL.createObjectURL(res.blob);
-        const prefix =
-          mode === 'single' ? `quiz-slide-${slideIdx + 1}` : 'youtube-short-quiz';
+        const prefix = isStoryMode
+          ? 'story-cinema-3d'
+          : mode === 'single'
+            ? `quiz-slide-${slideIdx + 1}`
+            : 'youtube-short-quiz';
         const generatedName = `${prefix}-${Date.now()}.${res.extension || 'webm'}`;
         setResult(res);
         setVideoUrl(url);
@@ -324,7 +361,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         triggerHaptic('error');
-        setErrorMsg(err instanceof Error ? err.message : 'فشل تصدير الفيديو');
+        setErrorMsg(formatExportErrorMessage(err));
         setStatus('error');
       });
   };
@@ -640,8 +677,10 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
 
   if (!isOpen) return null;
 
+  const isStoryStudio = project.studioMode === 'storyStudio';
   const fileName =
-    exportedFileName || `youtube-short-quiz-${Date.now()}.${result?.extension || 'webm'}`;
+    exportedFileName ||
+    `${isStoryStudio ? 'story-cinema-3d' : 'youtube-short-quiz'}-${Date.now()}.${result?.extension || 'webm'}`;
 
   const handleDownload = async () => {
     if (!result || isSaving) return;
@@ -765,6 +804,36 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
     triggerHaptic('medium');
     setIsCapturingThumb(true);
     try {
+      if (isStoryStudio) {
+        const scenes = project.storyScenes ?? [];
+        const schedules = computeStoryTimeline(
+          scenes,
+          project.timing,
+          project.storySettings,
+          project.template
+        );
+        const sched = schedules[0];
+        const firstLine = sched?.lines?.[0];
+        const captureTime = firstLine
+          ? firstLine.startTime + Math.min(0.9, firstLine.duration * 0.4)
+          : sched
+            ? sched.startTime + Math.min(1.2, sched.duration * 0.3)
+            : 0.6;
+        const blob = await exportStoryThumbnailJpg(project, captureTime);
+        if (blob) {
+          const thumbName = `story-cover-${Date.now()}.jpg`;
+          const res = await saveOrDownloadBlob(blob, thumbName, 'image/jpeg');
+          if (res.ok) {
+            triggerHaptic('success');
+            setSaveNotice('تم حفظ صورة الغلاف (JPG) بدقة الفيديو الكاملة.');
+          } else if (res.error) {
+            triggerHaptic('error');
+            setSaveNotice(`تعذر حفظ الغلاف: ${res.error}`);
+          }
+        }
+        return;
+      }
+
       const targetIdx = scopeMode === 'single' ? selectedSlideIdx : 0;
       const targetSlides =
         scopeMode === 'single' && project.slides[targetIdx]
@@ -867,11 +936,31 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
     setIsGeneratingKit(true);
     setKitError('');
     try {
-      const targetSlides = getActiveTargetSlides();
+      const targetSlides = isStoryStudio
+        ? (project.storyScenes ?? []).map((sc, idx) => ({
+            id: sc.id,
+            slideType: 'storyScene' as const,
+            badgeText: `المشهد ${idx + 1}`,
+            question: `${sc.title || `مشهد ${idx + 1}`}: ${(sc.lines[0]?.text || '').slice(0, 90)}`,
+            options: [
+              sc.lines[0]?.text || '',
+              sc.lines[1]?.text || '',
+              sc.lines[2]?.text || '',
+              sc.lines[3]?.text || '',
+            ] as [string, string, string, string],
+            correctIndex: 0 as const,
+            explanationText: project.storySettings?.endMoralTitle || '',
+          }))
+        : getActiveTargetSlides();
       const generated = await generateYoutubePublishKit(
         targetSlides,
         project.template.aspectRatio,
-        project.template.showIntroHook ? project.template.introHookText : undefined
+        isStoryStudio
+          ? project.storyTitle || project.name
+          : project.template.showIntroHook
+            ? project.template.introHookText
+            : undefined,
+        isStoryStudio ? 'story' : 'quiz'
       );
       const hashtagsLine = generated.hashtags.join(' ');
       const fullDescription =
@@ -994,8 +1083,8 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
 
         {/* Body */}
         <div className="p-4 sm:p-5 flex flex-col gap-4 overflow-y-auto">
-          {/* Export Format & Resolution Switcher */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+          {/* Export Format, Resolution & Quality Tier Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
             <div className="flex items-center justify-between sm:justify-start gap-2">
               <span className="text-[11px] font-bold text-[var(--pmuted)] shrink-0">الصيغة:</span>
               <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)]">
@@ -1015,7 +1104,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                       onClick={() => {
                         setFormatPref(fmt.id);
                         if (scopeMode === 'full' && (status === 'done' || status === 'error')) {
-                          startSingleOrFullExport('full', 0, fmt.id, resPref);
+                          startSingleOrFullExport('full', 0, fmt.id, resPref, qualityTier);
                         }
                       }}
                       className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
@@ -1050,7 +1139,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                       onClick={() => {
                         setResPref(rq.id);
                         if (scopeMode === 'full' && (status === 'done' || status === 'error')) {
-                          startSingleOrFullExport('full', 0, formatPref, rq.id);
+                          startSingleOrFullExport('full', 0, formatPref, rq.id, qualityTier);
                         }
                       }}
                       className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
@@ -1065,12 +1154,55 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                 })}
               </div>
             </div>
+
+            <div className="flex items-center justify-between sm:justify-end gap-2">
+              <span className="text-[11px] font-bold text-[var(--pmuted)] shrink-0">الجودة:</span>
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)]">
+                {(
+                  [
+                    { id: 'economy', label: 'سريع' },
+                    { id: 'balanced', label: 'متوازن' },
+                    { id: 'max', label: 'فائقة' },
+                  ] as { id: ExportQualityTier; label: string }[]
+                ).map((qt) => {
+                  const active = qualityTier === qt.id;
+                  return (
+                    <button
+                      key={qt.id}
+                      type="button"
+                      disabled={status === 'rendering'}
+                      onClick={() => {
+                        setQualityTier(qt.id);
+                        if (scopeMode === 'full' && (status === 'done' || status === 'error')) {
+                          startSingleOrFullExport('full', 0, formatPref, resPref, qt.id);
+                        }
+                      }}
+                      className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#00B050] text-white'
+                          : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                      }`}
+                    >
+                      {qt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
-          {/* Standalone Lossless Audio-Only WAV & Excluded Slides Notice */}
+          {/* Standalone Lossless Audio-Only WAV & Excluded Slides / Story Scenes Notice */}
           <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
             <div className="text-[11px] text-[var(--pmuted)] leading-relaxed">
-              {skippedSlideCount > 0 ? (
+              {isStoryStudio ? (
+                <span>
+                  إجمالي مشاهد القصة للتصدير:{' '}
+                  <strong className="text-[var(--ptxt)]">
+                    {(project.storyScenes ?? []).length}
+                  </strong>{' '}
+                  مشهد
+                </span>
+              ) : skippedSlideCount > 0 ? (
                 <span className="text-amber-500 dark:text-amber-300 font-bold">
                   تم استبعاد {skippedSlideCount} شريحة مؤقتاً من التصدير — سيشمل التصدير {activeSlides.length} شريحة مفعّلة.
                 </span>
@@ -1080,162 +1212,168 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              disabled={isExportingWav}
-              onClick={() => void handleDownloadWavAudioOnly()}
-              title="تصدير المسار الصوتي الكامل بدون خسارة (48kHz WAV) لبرامج المونتاج أو البودكاست"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] hover:border-[#00B050] disabled:opacity-50 text-[11px] font-bold text-[var(--ptxt)] cursor-pointer shrink-0"
-            >
-              {isExportingWav ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00B050]" />
-              ) : (
-                <Volume2 className="w-3.5 h-3.5 text-[#00B050]" />
-              )}
-              <span>{isExportingWav ? 'جارٍ تصدير WAV...' : 'تصدير الصوت فقط (WAV)'}</span>
-            </button>
-          </div>
-
-          {/* Pre-Export Pacing, Density & Safe-Zone Analyzer */}
-          <div
-            className={`rounded-xl border px-3 py-2.5 ${
-              analysisReport.hasCritical
-                ? 'bg-rose-500/10 border-rose-500/40'
-                : analysisReport.warningCount > 0
-                  ? 'bg-amber-500/10 border-amber-500/35'
-                  : 'bg-[#00B050]/10 border-[#00B050]/35'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            {!isStoryStudio && (
               <button
                 type="button"
-                onClick={() => setAnalyzerOpen((v) => !v)}
-                className="flex items-center gap-2 text-xs font-extrabold cursor-pointer min-w-0"
+                disabled={isExportingWav}
+                onClick={() => void handleDownloadWavAudioOnly()}
+                title="تصدير المسار الصوتي الكامل بدون خسارة (48kHz WAV) لبرامج المونتاج أو البودكاست"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] hover:border-[#00B050] disabled:opacity-50 text-[11px] font-bold text-[var(--ptxt)] cursor-pointer shrink-0"
               >
-                {analysisReport.hasCritical || analysisReport.warningCount > 0 ? (
-                  <AlertTriangle
-                    className={`w-4 h-4 shrink-0 ${
-                      analysisReport.hasCritical ? 'text-rose-400' : 'text-amber-300'
-                    }`}
-                  />
+                {isExportingWav ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00B050]" />
                 ) : (
-                  <ShieldCheck className="w-4 h-4 text-[#00B050] shrink-0" />
+                  <Volume2 className="w-3.5 h-3.5 text-[#00B050]" />
                 )}
-                <span className="truncate">
-                  {analysisReport.hasCritical
-                    ? `فحص الجاهزية: تنبيه مهم قبل التصدير`
-                    : analysisReport.warningCount > 0
-                      ? `فحص التوقيت والازدحام (${analysisReport.warningCount} ملاحظات)`
-                      : `فحص الجاهزية: متوازن وجاهز (${analysisReport.totalDurationSec.toFixed(1)} ث)`}
-                </span>
-                {analyzerOpen ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-[var(--pmuted)] shrink-0" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-[var(--pmuted)] shrink-0" />
-                )}
+                <span>{isExportingWav ? 'جارٍ تصدير WAV...' : 'تصدير الصوت فقط (WAV)'}</span>
               </button>
+            )}
+          </div>
 
-              {analysisReport.fixableCount > 0 && onApplyQuickFixProject && (
+          {/* Pre-Export Pacing, Density & Safe-Zone Analyzer (Quiz Studio) */}
+          {!isStoryStudio && (
+            <div
+              className={`rounded-xl border px-3 py-2.5 ${
+                analysisReport.hasCritical
+                  ? 'bg-rose-500/10 border-rose-500/40'
+                  : analysisReport.warningCount > 0
+                    ? 'bg-amber-500/10 border-amber-500/35'
+                    : 'bg-[#00B050]/10 border-[#00B050]/35'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    const fixed = applyAnalyzerAutoFixes(project);
-                    onApplyQuickFixProject(fixed);
-                    setSaveNotice('تم تطبيق الإصلاح التلقائي للتوقيت والموضع بنجاح ✓');
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#00B050] hover:bg-[#00c85b] text-white text-[10.5px] font-bold whitespace-nowrap cursor-pointer"
+                  onClick={() => setAnalyzerOpen((v) => !v)}
+                  className="flex items-center gap-2 text-xs font-extrabold cursor-pointer min-w-0"
                 >
-                  <Wrench className="w-3 h-3" />
-                  <span>إصلاح تلقائي ({analysisReport.fixableCount})</span>
+                  {analysisReport.hasCritical || analysisReport.warningCount > 0 ? (
+                    <AlertTriangle
+                      className={`w-4 h-4 shrink-0 ${
+                        analysisReport.hasCritical ? 'text-rose-400' : 'text-amber-300'
+                      }`}
+                    />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-[#00B050] shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {analysisReport.hasCritical
+                      ? `فحص الجاهزية: تنبيه مهم قبل التصدير`
+                      : analysisReport.warningCount > 0
+                        ? `فحص التوقيت والازدحام (${analysisReport.warningCount} ملاحظات)`
+                        : `فحص الجاهزية: متوازن وجاهز (${analysisReport.totalDurationSec.toFixed(1)} ث)`}
+                  </span>
+                  {analyzerOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-[var(--pmuted)] shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-[var(--pmuted)] shrink-0" />
+                  )}
                 </button>
+
+                {analysisReport.fixableCount > 0 && onApplyQuickFixProject && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fixed = applyAnalyzerAutoFixes(project);
+                      onApplyQuickFixProject(fixed);
+                      setSaveNotice('تم تطبيق الإصلاح التلقائي للتوقيت والموضع بنجاح ✓');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#00B050] hover:bg-[#00c85b] text-white text-[10.5px] font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    <Wrench className="w-3 h-3" />
+                    <span>إصلاح تلقائي ({analysisReport.fixableCount})</span>
+                  </button>
+                )}
+              </div>
+
+              {analyzerOpen && (
+                <div className="mt-2.5 pt-2 border-t border-white/10 space-y-1.5 max-h-40 overflow-y-auto">
+                  {analysisReport.issues.map((issue) => (
+                    <div
+                      key={issue.id}
+                      className="text-[11px] leading-relaxed flex items-start gap-2"
+                    >
+                      <span
+                        className={`font-extrabold shrink-0 ${
+                          issue.severity === 'critical'
+                            ? 'text-rose-400'
+                            : issue.severity === 'warn'
+                              ? 'text-amber-300'
+                              : 'text-[#6ee7b7]'
+                        }`}
+                      >
+                        {issue.severity === 'critical'
+                          ? 'تنبيه:'
+                          : issue.severity === 'warn'
+                            ? 'ملاحظة:'
+                            : 'جاهز:'}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-bold text-[var(--ptxt)]">{issue.title}</p>
+                        <p className="text-[10.5px] text-[var(--pmuted)]">{issue.detail}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
+          )}
 
-            {analyzerOpen && (
-              <div className="mt-2.5 pt-2 border-t border-white/10 space-y-1.5 max-h-40 overflow-y-auto">
-                {analysisReport.issues.map((issue) => (
-                  <div
-                    key={issue.id}
-                    className="text-[11px] leading-relaxed flex items-start gap-2"
+          {/* Export Scope Switcher (Quiz Studio) */}
+          {!isStoryStudio && (
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+              <button
+                type="button"
+                onClick={() => handleSwitchScope('full')}
+                className={`flex-1 min-w-[90px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                  scopeMode === 'full'
+                    ? 'bg-[#00B050] text-white'
+                    : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                }`}
+              >
+                الفيديو الكامل
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchScope('dualRatio')}
+                className={`flex-1 min-w-[115px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                  scopeMode === 'dualRatio'
+                    ? 'bg-[#00B050] text-white'
+                    : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                }`}
+              >
+                تصدير ثلاثي الأبعاد 🎬
+              </button>
+              {project.slides.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchScope('single')}
+                    className={`flex-1 min-w-[80px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      scopeMode === 'single'
+                        ? 'bg-[#00B050] text-white'
+                        : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
                   >
-                    <span
-                      className={`font-extrabold shrink-0 ${
-                        issue.severity === 'critical'
-                          ? 'text-rose-400'
-                          : issue.severity === 'warn'
-                            ? 'text-amber-300'
-                            : 'text-[#6ee7b7]'
-                      }`}
-                    >
-                      {issue.severity === 'critical'
-                        ? 'تنبيه:'
-                        : issue.severity === 'warn'
-                          ? 'ملاحظة:'
-                          : 'جاهز:'}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="font-bold text-[var(--ptxt)]">{issue.title}</p>
-                      <p className="text-[10.5px] text-[var(--pmuted)]">{issue.detail}</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+                    سؤال محدد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchScope('splitBatch')}
+                    className={`flex-1 min-w-[90px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      scopeMode === 'splitBatch'
+                        ? 'bg-[#00B050] text-white'
+                        : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    كل سؤال مستقل
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
-          {/* Export Scope Switcher */}
-          <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
-            <button
-              type="button"
-              onClick={() => handleSwitchScope('full')}
-              className={`flex-1 min-w-[90px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                scopeMode === 'full'
-                  ? 'bg-[#00B050] text-white'
-                  : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
-              }`}
-            >
-              الفيديو الكامل
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSwitchScope('dualRatio')}
-              className={`flex-1 min-w-[115px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                scopeMode === 'dualRatio'
-                  ? 'bg-[#00B050] text-white'
-                  : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
-              }`}
-            >
-              تصدير ثلاثي الأبعاد 🎬
-            </button>
-            {project.slides.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchScope('single')}
-                  className={`flex-1 min-w-[80px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                    scopeMode === 'single'
-                      ? 'bg-[#00B050] text-white'
-                      : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
-                  }`}
-                >
-                  سؤال محدد
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchScope('splitBatch')}
-                  className={`flex-1 min-w-[90px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                    scopeMode === 'splitBatch'
-                      ? 'bg-[#00B050] text-white'
-                      : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
-                  }`}
-                >
-                  كل سؤال مستقل
-                </button>
-              </>
-            )}
-          </div>
-
-          {status === 'idle' && scopeMode === 'dualRatio' && (
+          {!isStoryStudio && status === 'idle' && scopeMode === 'dualRatio' && (
             <div className="flex flex-col gap-3 p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
               <div className="flex items-start gap-2 text-xs text-[var(--ptxt)] leading-relaxed">
                 <Layers className="w-4 h-4 text-[#00B050] shrink-0 mt-0.5" />
@@ -1277,7 +1415,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
           )}
 
           {/* Idle controls for single slide or split batch mode */}
-          {status === 'idle' && scopeMode === 'single' && (
+          {!isStoryStudio && status === 'idle' && scopeMode === 'single' && (
             <div className="flex flex-col gap-3 p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs font-bold text-[var(--ptxt)]">
@@ -1305,7 +1443,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
             </div>
           )}
 
-          {status === 'idle' && scopeMode === 'splitBatch' && (
+          {!isStoryStudio && status === 'idle' && scopeMode === 'splitBatch' && (
             <div className="flex flex-col gap-3 p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
               <div className="flex items-start gap-2 text-xs text-[var(--ptxt)] leading-relaxed">
                 <Layers className="w-4 h-4 text-[#00B050] shrink-0 mt-0.5" />
@@ -1399,14 +1537,25 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center justify-between text-xs text-[var(--pmuted)]">
-                <span>الصيغة: {result.extension.toUpperCase()}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pmuted)]">
+                <span>
+                  الصيغة: <strong className="text-[var(--ptxt)]">{result.extension.toUpperCase()}</strong>
+                  {result.width && result.height ? ` · ${result.width}×${result.height}` : ''}
+                  {result.fps ? ` (${result.fps}fps)` : ''}
+                </span>
+                {result.engineLabel && <span className="truncate">{result.engineLabel}</span>}
                 <span className="font-mono-nums">
                   الحجم: {(result.blob.size / (1024 * 1024)).toFixed(2)} MB
                   {secondResult ? ` · 16:9: ${(secondResult.blob.size / (1024 * 1024)).toFixed(2)} MB` : ''}
                   {thirdResult ? ` · 1:1: ${(thirdResult.blob.size / (1024 * 1024)).toFixed(2)} MB` : ''}
                 </span>
               </div>
+
+              {result.usedFallback && result.fallbackReason && (
+                <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                  {result.fallbackReason}
+                </div>
+              )}
 
               {saveNotice && (
                 <div
@@ -1470,29 +1619,33 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                   <Camera className="w-4 h-4 text-[#00B050]" />
                   <span>{isCapturingThumb ? '...' : 'غلاف JPG'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDownloadSrt()}
-                  title="تنزيل ملف الترجمة الزمنية (.srt) المتوافق مع YouTube"
-                  className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] hover:border-[#00B050] text-xs font-bold transition-colors cursor-pointer"
-                >
-                  <FileText className="w-4 h-4 text-[var(--gold)]" />
-                  <span>ترجمة SRT</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isExportingWav}
-                  onClick={() => void handleDownloadWavAudioOnly()}
-                  title="تصدير المسار الصوتي الكامل بدون خسارة (48kHz WAV) لبرامج المونتاج أو البودكاست"
-                  className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] hover:border-[#00B050] disabled:opacity-50 text-xs font-bold transition-colors cursor-pointer"
-                >
-                  {isExportingWav ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-[#00B050]" />
-                  ) : (
-                    <Volume2 className="w-4 h-4 text-[#00B050]" />
-                  )}
-                  <span>{isExportingWav ? '...' : 'صوت WAV'}</span>
-                </button>
+                {!isStoryStudio && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadSrt()}
+                      title="تنزيل ملف الترجمة الزمنية (.srt) المتوافق مع YouTube"
+                      className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] hover:border-[#00B050] text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4 text-[var(--gold)]" />
+                      <span>ترجمة SRT</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isExportingWav}
+                      onClick={() => void handleDownloadWavAudioOnly()}
+                      title="تصدير المسار الصوتي الكامل بدون خسارة (48kHz WAV) لبرامج المونتاج أو البودكاست"
+                      className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] hover:border-[#00B050] disabled:opacity-50 text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      {isExportingWav ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-[#00B050]" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-[#00B050]" />
+                      )}
+                      <span>{isExportingWav ? '...' : 'صوت WAV'}</span>
+                    </button>
+                  </>
+                )}
                 {canNativeShare && (
                   <button
                     type="button"

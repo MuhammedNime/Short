@@ -11,6 +11,7 @@ import {
   SceneCameraMotion,
   SceneCharacterAction,
   SlideAudioClip,
+  StoryScene,
   isNarrativeSlideType,
 } from '../types/quiz';
 import {
@@ -2637,6 +2638,268 @@ export async function generateSlideVoiceoverSafe(
   }
 }
 
+export interface GeneratedStoryPayload {
+  storyTitle: string;
+  endMoralTitle: string;
+  endMoralSubtitle: string;
+  scenes: StoryScene[];
+}
+
+export interface GenerateStoryRequest {
+  topic: string;
+  tone: string;
+  sceneCount: number;
+  characters: Array<{ id: string; name: string; roleTitle?: string }>;
+  locations: Array<{ id: string; label: string; subtitle?: string }>;
+}
+
+function normalizeStoryPayloadFromAi(
+  raw: Record<string, unknown>,
+  req: GenerateStoryRequest
+): GeneratedStoryPayload {
+  const charIds = req.characters.map((c) => c.id);
+  const locIds = req.locations.map((l) => l.id);
+  const validMotions = ['zoomIn', 'zoomOut', 'panLeft', 'panRight', 'breathing'] as const;
+  const validAtmospheres = ['none', 'goldenDust', 'starlight', 'lanternGlow', 'rain'] as const;
+  const validPositions = ['left', 'center', 'right'] as const;
+  const validExpressions = ['calm', 'happy', 'serious', 'surprised'] as const;
+  const validTransitions = ['fade', 'zoomFade', 'wipeGold'] as const;
+
+  const rawScenes = Array.isArray(raw.scenes) ? raw.scenes : [];
+  if (rawScenes.length === 0) {
+    throw new AiApiError('لم يتمكن الذكاء الاصطناعي من إنشاء مشاهد صالحة للقصة.', 502);
+  }
+
+  const stamp = Date.now();
+  const scenes: StoryScene[] = rawScenes.slice(0, 6).map((scRaw, sIdx) => {
+    const sc = (scRaw && typeof scRaw === 'object' ? scRaw : {}) as Record<string, unknown>;
+    const rawLoc = typeof sc.locationId === 'string' ? sc.locationId.trim() : '';
+    const locationId = locIds.includes(rawLoc) ? rawLoc : locIds[sIdx % locIds.length];
+
+    const rawCharIds = Array.isArray(sc.characterIds)
+      ? sc.characterIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => charIds.includes(id))
+      : [];
+
+    const rawLines = Array.isArray(sc.lines) ? sc.lines : [];
+    const lines = rawLines
+      .map((lnRaw, lIdx) => {
+        const ln = (lnRaw && typeof lnRaw === 'object' ? lnRaw : {}) as Record<string, unknown>;
+        const text = typeof ln.text === 'string' ? ln.text.trim() : '';
+        if (!text) return null;
+        const spRaw = typeof ln.speakerId === 'string' ? ln.speakerId.trim() : '';
+        const speakerId = charIds.includes(spRaw)
+          ? spRaw
+          : rawCharIds[lIdx % Math.max(1, rawCharIds.length)] ?? charIds[0];
+        const posRaw = typeof ln.position === 'string' ? ln.position.trim() : '';
+        const position = (validPositions as readonly string[]).includes(posRaw)
+          ? (posRaw as 'left' | 'center' | 'right')
+          : validPositions[lIdx % 3];
+        const expRaw = typeof ln.expression === 'string' ? ln.expression.trim() : '';
+        const expression = (validExpressions as readonly string[]).includes(expRaw)
+          ? (expRaw as 'calm' | 'happy' | 'serious' | 'surprised')
+          : 'calm';
+
+        return {
+          id: `ai-line-${stamp}-${sIdx}-${lIdx}`,
+          speakerId,
+          position,
+          expression,
+          text,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (lines.length === 0) {
+      lines.push({
+        id: `ai-line-${stamp}-${sIdx}-0`,
+        speakerId: charIds[0],
+        position: 'center',
+        expression: 'calm',
+        text: req.topic.trim(),
+      });
+    }
+
+    const castSet = new Set(rawCharIds);
+    for (const ln of lines) {
+      if (castSet.size < 3) castSet.add(ln.speakerId);
+    }
+    const finalCast = Array.from(castSet).slice(0, 3);
+
+    const motRaw = typeof sc.cameraMotion === 'string' ? sc.cameraMotion.trim() : '';
+    const atmRaw = typeof sc.atmosphere === 'string' ? sc.atmosphere.trim() : '';
+
+    return {
+      id: `ai-scene-${stamp}-${sIdx}`,
+      title:
+        typeof sc.title === 'string' && sc.title.trim()
+          ? sc.title.trim()
+          : `المشهد ${sIdx + 1}`,
+      locationId,
+      cameraMotion: (validMotions as readonly string[]).includes(motRaw)
+        ? (motRaw as StoryScene['cameraMotion'])
+        : validMotions[sIdx % validMotions.length],
+      atmosphere: (validAtmospheres as readonly string[]).includes(atmRaw)
+        ? (atmRaw as StoryScene['atmosphere'])
+        : 'goldenDust',
+      sceneBannerText:
+        typeof sc.sceneBannerText === 'string' && sc.sceneBannerText.trim()
+          ? sc.sceneBannerText.trim()
+          : typeof sc.title === 'string' && sc.title.trim()
+            ? sc.title.trim()
+            : `المشهد ${sIdx + 1}`,
+      characterIds: finalCast.length > 0 ? finalCast : [charIds[0]],
+      transition: validTransitions[sIdx % validTransitions.length],
+      lines,
+    };
+  });
+
+  return {
+    storyTitle:
+      typeof raw.storyTitle === 'string' && raw.storyTitle.trim()
+        ? raw.storyTitle.trim()
+        : req.topic.trim().slice(0, 60),
+    endMoralTitle:
+      typeof raw.endMoralTitle === 'string' && raw.endMoralTitle.trim()
+        ? raw.endMoralTitle.trim()
+        : 'الأمانةُ والصدقُ يرفعانِ صاحبهما في الدنيا والآخرة',
+    endMoralSubtitle:
+      typeof raw.endMoralSubtitle === 'string' && raw.endMoralSubtitle.trim()
+        ? raw.endMoralSubtitle.trim()
+        : 'شاركنا رأيك في التعليقات واشترك لمزيد من القصص الهادفة',
+    scenes,
+  };
+}
+
+export async function generateStoryWithAi(
+  req: GenerateStoryRequest
+): Promise<GeneratedStoryPayload> {
+  const cleanTopic = req.topic.trim();
+  if (!cleanTopic) {
+    throw new AiApiError('يرجى كتابة موضوع القصة أو الحوار أولاً.', 400);
+  }
+  const safeCount = Math.max(2, Math.min(6, Math.round(Number(req.sceneCount) || 3)));
+
+  if (hasAnyEmbeddedTextAiKeys() && !BUILD_API_BASE) {
+    try {
+      const { GoogleGenAI, ThinkingLevel, Type } = await import('@google/genai');
+      const promptText = `الموضوع المطلوب تحويله إلى قصة مصورة متحركة متعددة الشخصيات: "${cleanTopic}"
+الأسلوب الدرامي المطلوب: ${req.tone || 'قصة إسلامية هادفة'}
+عدد المشاهد المطلوبة: ${safeCount} مشاهد
+
+الشخصيات المتاحة (استخدم فقط المعرّفات التالية في characterIds و speakerId):
+${req.characters.map((c) => `- id: "${c.id}" | الاسم: ${c.name} (${c.roleTitle || 'شخصية'})`).join('\n')}
+
+الأماكن المتاحة (استخدم فقط المعرّفات التالية في locationId):
+${req.locations.map((l) => `- id: "${l.id}" | المكان: ${l.label}${l.subtitle ? ` (${l.subtitle})` : ''}`).join('\n')}
+
+قواعد التأليف الإلزامية:
+1. ممنوع وضع أي أسئلة مسابقات أو خيارات؛ هذا فيديو سينمائي قصصي حواري بالكامل.
+2. قسّم القصة إلى ${safeCount} مشاهد مترابطة، وفي كل مشهد 2-3 أسطر حوار عربية فصحى مؤثرة ومختصرة.
+3. أرجع JSON Object يحتوي: storyTitle, endMoralTitle, endMoralSubtitle, scenes.`;
+
+      const storySysInst =
+        'أنت مخرج وكاتب سيناريو محترف لأفلام الشورتس القصصية الإسلامية والتربوية 3D. تكتب حوارات عربية مؤثرة ومركزة.';
+
+      let parsed: Record<string, unknown> | null = null;
+      let geminiErr: unknown = null;
+
+      if (EMBEDDED_CLIENT_GEMINI_KEYS.length > 0) {
+        try {
+          const response = await runApkGeminiWithRotation(async (apiKey) => {
+            const ai = new GoogleGenAI({ apiKey });
+            return ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: promptText,
+              config: {
+                temperature: 0.92,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                systemInstruction: storySysInst,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    storyTitle: { type: Type.STRING },
+                    endMoralTitle: { type: Type.STRING },
+                    endMoralSubtitle: { type: Type.STRING },
+                    scenes: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          title: { type: Type.STRING },
+                          locationId: { type: Type.STRING },
+                          cameraMotion: { type: Type.STRING },
+                          atmosphere: { type: Type.STRING },
+                          sceneBannerText: { type: Type.STRING },
+                          characterIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          lines: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                speakerId: { type: Type.STRING },
+                                position: { type: Type.STRING },
+                                expression: { type: Type.STRING },
+                                text: { type: Type.STRING },
+                              },
+                              required: ['speakerId', 'position', 'expression', 'text'],
+                            },
+                          },
+                        },
+                        required: ['title', 'locationId', 'characterIds', 'lines'],
+                      },
+                    },
+                  },
+                  required: ['storyTitle', 'endMoralTitle', 'endMoralSubtitle', 'scenes'],
+                },
+              },
+            });
+          });
+          parsed = extractClientJsonPayload(response.text ?? '{}') as Record<string, unknown>;
+        } catch (err) {
+          geminiErr = err;
+        }
+      }
+
+      if (!parsed && (EMBEDDED_CLIENT_GROQ_KEYS.length > 0 || EMBEDDED_CLIENT_OPENROUTER_KEYS.length > 0)) {
+        parsed = (await runApkExternalJsonFallback(storySysInst, promptText)) as Record<
+          string,
+          unknown
+        >;
+      } else if (!parsed && geminiErr) {
+        throw geminiErr;
+      }
+
+      return normalizeStoryPayloadFromAi(parsed ?? {}, req);
+    } catch (err) {
+      if (err instanceof AiApiError) throw err;
+      throw formatGeminiClientError(err);
+    }
+  }
+
+  const res = await fetchAi('/api/ai/generate-story', {
+    topic: cleanTopic,
+    tone: req.tone,
+    sceneCount: safeCount,
+    characters: req.characters,
+    locations: req.locations,
+  });
+
+  const data = await parseJsonSafe<
+    Partial<GeneratedStoryPayload> & { error?: string; quotaExhausted?: boolean }
+  >(res);
+  if (!res.ok || !Array.isArray(data.scenes)) {
+    throw new AiApiError(
+      data.error || 'تعذر توليد سيناريو القصة من الخادم.',
+      res.status,
+      Boolean(data.quotaExhausted)
+    );
+  }
+  return normalizeStoryPayloadFromAi(data as Record<string, unknown>, req);
+}
+
 export interface YoutubePublishKit {
   title: string;
   titleVariants?: Array<{ angle: string; title: string }>;
@@ -2649,12 +2912,15 @@ export interface YoutubePublishKit {
 export async function generateYoutubePublishKit(
   slides: QuestionSlide[],
   aspectRatio: '9:16' | '16:9' | '1:1',
-  hookText?: string
+  hookText?: string,
+  mode: 'quiz' | 'story' = 'quiz'
 ): Promise<YoutubePublishKit> {
   const validSlides = slides.filter((s) => (s.question || '').trim().length > 0).slice(0, 15);
   if (validSlides.length === 0) {
-    throw new AiApiError('لا توجد أسئلة صالحة لتوليد بيانات النشر.', 400);
+    throw new AiApiError('لا توجد محتويات صالحة لتوليد بيانات النشر.', 400);
   }
+
+  const isStoryKit = mode === 'story' || validSlides.every((s) => s.slideType === 'storyScene');
 
   if (hasAnyEmbeddedTextAiKeys() && !BUILD_API_BASE) {
     try {
@@ -2667,7 +2933,19 @@ export async function generateYoutubePublishKit(
         })
         .join('\n');
 
-      const promptText = `لدينا فيديو مسابقة أسئلة باللغة العربية بصيغة ${isShorts ? 'YouTube Shorts (عمودي 9:16)' : 'YouTube أفقي (16:9)'}.
+      const promptText = isStoryKit
+        ? `لدينا فيديو قصة وحوار سينمائي 3D هادف باللغة العربية بصيغة ${isShorts ? 'YouTube Shorts (عمودي 9:16)' : 'YouTube أفقي (16:9)'}.
+${hookText?.trim() ? `عنوان القصة: ${hookText.trim()}\n` : ''}مشاهد وحوارات القصة:
+${summaryLines}
+
+المطلوب إنشاء حزمة نشر احترافية باللغة العربية تزيد نسبة النقر والتعليقات على يوتيوب، بصيغة JSON فقط تحتوي الحقول التالية:
+- title: عنوان درامي مشوق (أقل من 55 حرفاً${isShorts ? '، مع إضافة #Shorts في نهايته' : ''})
+- titleVariants: مصفوفة من 3 عناوين متنافسة بأساليب فيروسية مختلفة (الأول بأسلوب "تشويق"، الثاني بأسلوب "عبرة"، الثالث بأسلوب "حوار مفاجئ")، كل كائن يحتوي { angle, title } وكل عنوان أقل من 55 حرفاً${isShorts ? ' مع #Shorts' : ''}
+- description: وصف متكامل وجذاب يوضح قيمة القصة ويدعو للاشتراك، مع الهاشتاغات المناسبة في نهايته
+- hashtags: مصفوفة من 5 إلى 8 هاشتاغات تبدأ بـ #
+- tags: مصفوفة من 8 إلى 12 كلمة مفتاحية بدون علامة #
+- pinnedComment: تعليق تفاعلي يدعو المشاهد لمشاركة العبرة أو رأيه في القصة`
+        : `لدينا فيديو مسابقة أسئلة باللغة العربية بصيغة ${isShorts ? 'YouTube Shorts (عمودي 9:16)' : 'YouTube أفقي (16:9)'}.
 ${hookText?.trim() ? `عبارة البداية (Hook): ${hookText.trim()}\n` : ''}الأسئلة الموجودة في الفيديو:
 ${summaryLines}
 
@@ -2679,8 +2957,9 @@ ${summaryLines}
 - tags: مصفوفة من 8 إلى 12 كلمة مفتاحية قوية للبحث في يوتيوب بدون علامة #
 - pinnedComment: تعليق تفاعلي قصير وممتع جاهز للتثبيت تحت الفيديو يدفع المشاهدين لكتابة نتيجتهم في التعليقات`;
 
-      const kitSystemInstruction =
-        'أنت خبير سيو يوتيوب وصناعة محتوى شورتس المسابقات باللغة العربية. اكتب عناوين عالية النقر بدون حشو، وأوصافاً طبيعية، وتعليقات تفاعلية ذكية.';
+      const kitSystemInstruction = isStoryKit
+        ? 'أنت خبير سيو يوتيوب لقنوات القصص والحكايات الدينية والتربوية العربية.'
+        : 'أنت خبير سيو يوتيوب وصناعة محتوى شورتس المسابقات باللغة العربية. اكتب عناوين عالية النقر بدون حشو، وأوصافاً طبيعية، وتعليقات تفاعلية ذكية.';
 
       let parsed: Partial<YoutubePublishKit> | null = null;
       let geminiErr: unknown = null;
@@ -2797,12 +3076,22 @@ ${summaryLines}
         : [];
 
       return {
-        title: (parsed.title || 'اختبر ذكاءك في هذا التحدي! #Shorts').trim().slice(0, 100),
+        title: (
+          parsed.title ||
+          (isStoryKit ? 'قصة قصيرة مؤثرة ستغير نظرتك! #Shorts' : 'اختبر ذكاءك في هذا التحدي! #Shorts')
+        )
+          .trim()
+          .slice(0, 100),
         titleVariants,
         description: (parsed.description || '').trim(),
         hashtags,
         tags,
-        pinnedComment: (parsed.pinnedComment || 'كم إجابة صحيحة جبت؟ اكتب نتيجتك في التعليقات 👇').trim(),
+        pinnedComment: (
+          parsed.pinnedComment ||
+          (isStoryKit
+            ? 'ما أكثر مشهد أعجبك في هذه القصة؟ شاركنا رأيك في التعليقات 👇'
+            : 'كم إجابة صحيحة جبت؟ اكتب نتيجتك في التعليقات 👇')
+        ).trim(),
       };
     } catch (err) {
       if (err instanceof AiApiError) throw err;
@@ -2819,6 +3108,7 @@ ${summaryLines}
     })),
     aspectRatio,
     hookText,
+    mode: isStoryKit ? 'story' : 'quiz',
   });
 
   const data = await parseJsonSafe<Partial<YoutubePublishKit> & { error?: string; quotaExhausted?: boolean }>(res);

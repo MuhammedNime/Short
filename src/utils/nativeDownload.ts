@@ -11,6 +11,20 @@ interface AndroidNativeBridgeApi {
   shareFile?: (base64Data: string, fileName: string, mimeType: string) => string;
 }
 
+export interface NativeTransferOptions {
+  signal?: AbortSignal;
+  onProgress?: (progressRatio: number) => void;
+}
+
+export interface NativeSaveResult {
+  savedNatively: boolean;
+  ok: boolean;
+  fileName?: string;
+  savedLocation?: string;
+  contentUri?: string;
+  error?: string;
+}
+
 function getAndroidBridge(): AndroidNativeBridgeApi | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { AndroidNativeBridge?: AndroidNativeBridgeApi };
@@ -62,6 +76,31 @@ export function normalizeExportMime(mimeType?: string, fileName?: string): strin
   return 'application/octet-stream';
 }
 
+export function ensureMatchingFileName(fileName: string, safeMime: string): string {
+  const clean = (fileName || 'export').trim().replace(/[\\/:*?"<>|]+/g, '_') || 'export';
+  const expectedExt =
+    safeMime === 'video/mp4'
+      ? '.mp4'
+      : safeMime === 'video/webm'
+        ? '.webm'
+        : safeMime === 'image/jpeg'
+          ? '.jpg'
+          : safeMime === 'image/png'
+            ? '.png'
+            : safeMime === 'application/json'
+              ? '.json'
+              : safeMime === 'audio/wav'
+                ? '.wav'
+                : '';
+  if (!expectedExt) return clean;
+  const lower = clean.toLowerCase();
+  if (lower.endsWith(expectedExt)) return clean;
+  if (expectedExt === '.jpg' && lower.endsWith('.jpeg')) return clean;
+  const dotIdx = clean.lastIndexOf('.');
+  const stem = dotIdx > 0 ? clean.slice(0, dotIdx) : clean;
+  return `${stem}${expectedExt}`;
+}
+
 export function canShareNatively(fileName: string, mimeType: string, blob: Blob): boolean {
   if (getAndroidBridge()?.shareFile || getAndroidBridge()?.finishShareFile) return true;
   const safeMime = normalizeExportMime(mimeType || blob.type, fileName);
@@ -81,16 +120,16 @@ export function canShareNatively(fileName: string, mimeType: string, blob: Blob)
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
-  const blockSize = 0x8000;
-  let binary = '';
+  const blockSize = 0x2000; // 8 KB sub-blocks avoid call-stack limits on all Android WebViews
+  const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += blockSize) {
     const sub = bytes.subarray(i, Math.min(i + blockSize, bytes.length));
-    binary += String.fromCharCode(...sub);
+    parts.push(String.fromCharCode(...sub));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
-async function blobToBase64(blob: Blob): Promise<string> {
+async function blobSliceToBase64(blob: Blob): Promise<string> {
   if (typeof blob.arrayBuffer === 'function') {
     try {
       const buf = await blob.arrayBuffer();
@@ -106,7 +145,7 @@ async function blobToBase64(blob: Blob): Promise<string> {
       const marker = result.indexOf(';base64,');
       resolve(marker >= 0 ? result.slice(marker + 8) : result);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read blob'));
+    reader.onerror = () => reject(reader.error ?? new Error('تعذر قراءة بيانات الملف.'));
     reader.readAsDataURL(blob);
   });
 }
@@ -115,23 +154,38 @@ async function streamBlobToAndroidBridge(
   bridge: AndroidNativeBridgeApi,
   blob: Blob,
   fileName: string,
-  safeMime: string
+  safeMime: string,
+  options?: NativeTransferOptions
 ): Promise<string | null> {
   if (!bridge.beginSaveFile || !bridge.appendSaveChunk) return null;
+  if (options?.signal?.aborted) {
+    throw new Error('تم إلغاء نقل الملف.');
+  }
+  if (!blob || blob.size <= 0) {
+    throw new Error('ملف الفيديو فارغ ولا يمكن حفظه.');
+  }
+
   const uploadId = bridge.beginSaveFile(fileName, safeMime);
-  if (!uploadId) return null;
+  if (!uploadId) {
+    throw new Error('تعذر تهيئة ملف الحفظ المؤقت على الجهاز.');
+  }
 
   const CHUNK_SIZE = 256 * 1024; // 256 KB chunks keep Android WebView JNI responsive
   try {
     let chunkCount = 0;
     for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
-      const slice = blob.slice(offset, Math.min(offset + CHUNK_SIZE, blob.size));
-      const b64 = await blobToBase64(slice);
+      if (options?.signal?.aborted) {
+        throw new Error('تم إلغاء نقل الملف.');
+      }
+      const end = Math.min(offset + CHUNK_SIZE, blob.size);
+      const slice = blob.slice(offset, end);
+      const b64 = await blobSliceToBase64(slice);
       const ok = bridge.appendSaveChunk(uploadId, b64);
       if (!ok) {
-        throw new Error('تعذر كتابة بيانات الملف على الجهاز');
+        throw new Error('تعذر كتابة جزء من الملف على ذاكرة الجهاز.');
       }
       chunkCount += 1;
+      options?.onProgress?.(end / blob.size);
       if (chunkCount % 4 === 0) {
         await new Promise((r) => window.setTimeout(r, 0));
       }
@@ -147,40 +201,80 @@ async function streamBlobToAndroidBridge(
   }
 }
 
-export async function saveOrDownloadBlob(
-  blob: Blob,
-  fileName: string,
-  mimeType?: string
-): Promise<{
-  savedNatively: boolean;
+function parseBridgeResponse(raw: string, fallbackFileName: string): {
   ok: boolean;
   fileName?: string;
   savedLocation?: string;
+  contentUri?: string;
   error?: string;
-}> {
+} {
+  try {
+    const parsed = JSON.parse(raw) as {
+      ok?: boolean;
+      fileName?: string;
+      savedLocation?: string;
+      contentUri?: string;
+      error?: string;
+    };
+    return {
+      ok: Boolean(parsed.ok),
+      fileName: parsed.fileName ?? fallbackFileName,
+      savedLocation: parsed.savedLocation,
+      contentUri: parsed.contentUri,
+      error: parsed.error,
+    };
+  } catch {
+    return {
+      ok: false,
+      fileName: fallbackFileName,
+      error: 'استجابة غير صالحة من نظام الحفظ على الجهاز.',
+    };
+  }
+}
+
+export async function saveOrDownloadBlob(
+  blob: Blob,
+  fileName: string,
+  mimeType?: string,
+  options?: NativeTransferOptions
+): Promise<NativeSaveResult> {
+  if (!blob || blob.size <= 0) {
+    return { savedNatively: false, ok: false, error: 'الملف فارغ ولا يمكن حفظه.' };
+  }
+
   const bridge = getAndroidBridge();
   const safeMime = normalizeExportMime(mimeType || blob.type, fileName);
+  const safeFileName = ensureMatchingFileName(fileName, safeMime);
 
   if (bridge?.beginSaveFile && bridge?.appendSaveChunk && bridge?.finishSaveFile) {
+    let uploadId: string | null = null;
     try {
-      const uploadId = await streamBlobToAndroidBridge(bridge, blob, fileName, safeMime);
+      uploadId = await streamBlobToAndroidBridge(bridge, blob, safeFileName, safeMime, options);
       if (uploadId) {
+        if (options?.signal?.aborted) {
+          bridge.abortSaveFile?.(uploadId);
+          return { savedNatively: true, ok: false, error: 'تم إلغاء حفظ الملف.' };
+        }
         const raw = bridge.finishSaveFile(uploadId);
-        const parsed = JSON.parse(raw) as {
-          ok?: boolean;
-          fileName?: string;
-          savedLocation?: string;
-          error?: string;
-        };
+        uploadId = null;
+        const parsed = parseBridgeResponse(raw, safeFileName);
         return {
           savedNatively: true,
-          ok: Boolean(parsed.ok),
-          fileName: parsed.fileName ?? fileName,
+          ok: parsed.ok,
+          fileName: parsed.fileName ?? safeFileName,
           savedLocation: parsed.savedLocation,
+          contentUri: parsed.contentUri,
           error: parsed.error,
         };
       }
     } catch (err) {
+      if (uploadId) {
+        try {
+          bridge.abortSaveFile?.(uploadId);
+        } catch {
+          // ignore
+        }
+      }
       return {
         savedNatively: true,
         ok: false,
@@ -190,20 +284,24 @@ export async function saveOrDownloadBlob(
   }
 
   if (bridge?.saveFile) {
-    try {
-      const base64 = await blobToBase64(blob);
-      const raw = bridge.saveFile(base64, fileName, safeMime);
-      const parsed = JSON.parse(raw) as {
-        ok?: boolean;
-        fileName?: string;
-        savedLocation?: string;
-        error?: string;
-      };
+    // Guard against OOM on single-shot legacy bridge when file is very large (>15 MB)
+    if (blob.size > 15 * 1024 * 1024) {
       return {
         savedNatively: true,
-        ok: Boolean(parsed.ok),
-        fileName: parsed.fileName ?? fileName,
+        ok: false,
+        error: 'حجم الملف كبير جداً على جسر الحفظ القديم. يرجى تحديث نسخة التطبيق.',
+      };
+    }
+    try {
+      const base64 = await blobSliceToBase64(blob);
+      const raw = bridge.saveFile(base64, safeFileName, safeMime);
+      const parsed = parseBridgeResponse(raw, safeFileName);
+      return {
+        savedNatively: true,
+        ok: parsed.ok,
+        fileName: parsed.fileName ?? safeFileName,
         savedLocation: parsed.savedLocation,
+        contentUri: parsed.contentUri,
         error: parsed.error,
       };
     } catch (err) {
@@ -218,12 +316,13 @@ export async function saveOrDownloadBlob(
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName;
+  a.download = safeFileName;
   document.body.appendChild(a);
   a.click();
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return { savedNatively: false, ok: true, fileName };
+  options?.onProgress?.(1);
+  return { savedNatively: false, ok: true, fileName: safeFileName };
 }
 
 export async function shareBlobNatively(
@@ -231,43 +330,64 @@ export async function shareBlobNatively(
   fileName: string,
   mimeType: string,
   title = 'فيديو شورتس الأسئلة',
-  shareText = ''
+  shareText = '',
+  options?: NativeTransferOptions
 ): Promise<boolean> {
+  if (!blob || blob.size <= 0) {
+    throw new Error('الملف فارغ ولا يمكن مشاركته.');
+  }
+
   const bridge = getAndroidBridge();
   const safeMime = normalizeExportMime(mimeType || blob.type, fileName);
+  const safeFileName = ensureMatchingFileName(fileName, safeMime);
 
   if (
     bridge?.beginSaveFile &&
     bridge?.appendSaveChunk &&
     (bridge?.finishShareFileWithText || bridge?.finishShareFile)
   ) {
-    const uploadId = await streamBlobToAndroidBridge(bridge, blob, fileName, safeMime);
-    if (uploadId) {
-      const raw = bridge.finishShareFileWithText
-        ? bridge.finishShareFileWithText(uploadId, shareText)
-        : bridge.finishShareFile!(uploadId);
-      try {
-        const parsed = JSON.parse(raw) as { ok?: boolean };
-        return Boolean(parsed.ok);
-      } catch {
-        return true;
+    let uploadId: string | null = null;
+    try {
+      uploadId = await streamBlobToAndroidBridge(bridge, blob, safeFileName, safeMime, options);
+      if (uploadId) {
+        if (options?.signal?.aborted) {
+          bridge.abortSaveFile?.(uploadId);
+          return false;
+        }
+        const raw = bridge.finishShareFileWithText
+          ? bridge.finishShareFileWithText(uploadId, shareText)
+          : bridge.finishShareFile!(uploadId);
+        uploadId = null;
+        const parsed = parseBridgeResponse(raw, safeFileName);
+        if (!parsed.ok && parsed.error) {
+          throw new Error(parsed.error);
+        }
+        return parsed.ok;
       }
+    } catch (err) {
+      if (uploadId) {
+        try {
+          bridge.abortSaveFile?.(uploadId);
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
     }
   }
 
   if (bridge?.shareFile) {
-    const base64 = await blobToBase64(blob);
-    const raw = bridge.shareFile(base64, fileName, safeMime);
-    try {
-      const parsed = JSON.parse(raw) as { ok?: boolean };
-      return Boolean(parsed.ok);
-    } catch {
-      return true;
+    if (blob.size > 15 * 1024 * 1024) {
+      throw new Error('حجم الملف كبير جداً على جسر المشاركة القديم.');
     }
+    const base64 = await blobSliceToBase64(blob);
+    const raw = bridge.shareFile(base64, safeFileName, safeMime);
+    const parsed = parseBridgeResponse(raw, safeFileName);
+    return parsed.ok;
   }
 
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-    const file = new File([blob], fileName, { type: safeMime });
+    const file = new File([blob], safeFileName, { type: safeMime });
     await navigator.share({ title, text: shareText || undefined, files: [file] });
     return true;
   }

@@ -4,6 +4,7 @@ import {
   Bot,
   Brain,
   Calendar,
+  Clapperboard,
   Cloud,
   Crown,
   Film,
@@ -15,6 +16,7 @@ import {
   LayoutGrid,
   Loader2,
   Lock,
+  MapPin,
   Menu,
   Music,
   Palette,
@@ -25,8 +27,10 @@ import {
   Sparkles,
   Undo2,
   UploadCloud,
+  Users,
   Video,
   Youtube,
+  Zap,
 } from 'lucide-react';
 import {
   isHapticsEnabled,
@@ -34,6 +38,11 @@ import {
   triggerHaptic,
 } from './utils/haptics';
 import { soundEngine } from './audio/soundEngine';
+import {
+  BUILTIN_3D_CHARACTERS,
+  DEFAULT_STORY_CINEMA_SETTINGS,
+  createDefaultStoryScenes,
+} from './data/storyAssets';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -59,6 +68,7 @@ import {
   deepCloneSlide,
   deepCloneValue,
   deleteProjectFromStore,
+  ensureStoryDataOnProject,
   getLastActiveProjectIdForWorkspace,
   listProjectsFromStore,
   loadProjectById,
@@ -78,7 +88,9 @@ import {
   QuizProject,
   STUDIO_THEME_ORDER,
   SlideType,
+  StoryScene,
   StudioLayerId,
+  StudioMode,
   TemplateSettings,
   TimingSettings,
   VIRAL_GAME_OPTIONS,
@@ -88,11 +100,12 @@ import {
   applyThemeBackgroundOnly,
   cloneAudioSettings,
   createDefaultProject,
+  createStarterSlideForType,
   createStarterSlideForWorkspace,
   createUniqueId,
   createWorkspaceProject,
   getCanvasDimensions,
-  getTotalDuration,
+  getProjectTotalDuration,
   inferProjectWorkspaceType,
   isNarrativeSlideType,
 } from './types/quiz';
@@ -100,8 +113,15 @@ import { isAppLockEnabled } from './utils/appLock';
 import { setRootBackHandler } from './utils/androidBack';
 import { buildChallengeShareUrlAsync } from './utils/challengeShare';
 import { isAndroidNativeApp } from './utils/nativeDownload';
+import {
+  StudioUiPreferences,
+  applyStudioUiSkinToDom,
+  loadStudioUiPreferences,
+  saveStudioUiPreferences,
+} from './utils/studioUiTheme';
 
 type StudioTab = 'slides' | 'layers' | 'ai' | 'avatar' | 'template' | 'audio' | 'import' | 'youtube';
+type StoryTab = 'scenes' | 'storyCast' | 'storyLocations' | 'storyAi' | 'storyLook' | 'youtube';
 type MobileStageMode = 'compact' | 'expanded' | 'collapsed';
 type StudioUiTheme = 'darkGold' | 'midnightPro' | 'emeraldStudio' | 'lightSand';
 
@@ -137,6 +157,14 @@ const loadBrandKitSwitcherModal = () => import('./components/BrandKitSwitcherMod
 const loadContentCalendarModal = () => import('./components/ContentCalendarModal');
 const loadTranslateVideoModal = () => import('./components/TranslateVideoModal');
 const loadAppLockGate = () => import('./components/AppLockGate');
+const loadStoryScenesPanel = () => import('./components/StoryScenesPanel');
+const loadStoryCastLocationsPanel = () => import('./components/StoryCastLocationsPanel');
+const loadStoryAiGeneratorPanel = () => import('./components/StoryAiGeneratorPanel');
+const loadStoryTemplateAudioPanel = () => import('./components/StoryTemplateAudioPanel');
+const loadStoryStoryboardBar = () => import('./components/StoryStoryboardBar');
+const loadStudioStoryboardBar = () => import('./components/StudioStoryboardBar');
+const loadQuickStartModal = () => import('./components/QuickStartModal');
+const loadStudioAppearanceModal = () => import('./components/StudioAppearanceModal');
 
 const ShortsPreviewStage = lazy(() =>
   loadShortsPreviewStage().then((m) => ({ default: m.ShortsPreviewStage }))
@@ -201,6 +229,30 @@ const AppLockScreen = lazy(() =>
 const ManageLockModal = lazy(() =>
   loadAppLockGate().then((m) => ({ default: m.ManageLockModal }))
 );
+const StoryScenesPanel = lazy(() =>
+  loadStoryScenesPanel().then((m) => ({ default: m.StoryScenesPanel }))
+);
+const StoryCastLocationsPanel = lazy(() =>
+  loadStoryCastLocationsPanel().then((m) => ({ default: m.StoryCastLocationsPanel }))
+);
+const StoryAiGeneratorPanel = lazy(() =>
+  loadStoryAiGeneratorPanel().then((m) => ({ default: m.StoryAiGeneratorPanel }))
+);
+const StoryTemplateAudioPanel = lazy(() =>
+  loadStoryTemplateAudioPanel().then((m) => ({ default: m.StoryTemplateAudioPanel }))
+);
+const StoryStoryboardBar = lazy(() =>
+  loadStoryStoryboardBar().then((m) => ({ default: m.StoryStoryboardBar }))
+);
+const StudioStoryboardBar = lazy(() =>
+  loadStudioStoryboardBar().then((m) => ({ default: m.StudioStoryboardBar }))
+);
+const QuickStartModal = lazy(() =>
+  loadQuickStartModal().then((m) => ({ default: m.QuickStartModal }))
+);
+const StudioAppearanceModal = lazy(() =>
+  loadStudioAppearanceModal().then((m) => ({ default: m.StudioAppearanceModal }))
+);
 
 function preloadStudioTab(tab: StudioTab): void {
   switch (tab) {
@@ -224,6 +276,27 @@ function preloadStudioTab(tab: StudioTab): void {
       break;
     case 'import':
       void loadBulkImportPanel();
+      break;
+    case 'youtube':
+      void loadYouTubePublishPanel();
+      break;
+  }
+}
+
+function preloadStoryTab(tab: StoryTab): void {
+  switch (tab) {
+    case 'scenes':
+      void loadStoryScenesPanel();
+      break;
+    case 'storyCast':
+    case 'storyLocations':
+      void loadStoryCastLocationsPanel();
+      break;
+    case 'storyAi':
+      void loadStoryAiGeneratorPanel();
+      break;
+    case 'storyLook':
+      void loadStoryTemplateAudioPanel();
       break;
     case 'youtube':
       void loadYouTubePublishPanel();
@@ -401,11 +474,23 @@ export default function App({
   const [isWorkspaceDrawerOpen, setIsWorkspaceDrawerOpen] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioTab>('slides');
+  const [storyTab, setStoryTab] = useState<StoryTab>('scenes');
   const [tabHistory, setTabHistory] = useState<StudioTab[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<StudioLayerId | null>(null);
   const [mobileStageMode, setMobileStageMode] = useState<MobileStageMode>('compact');
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [activeStorySceneIndex, setActiveStorySceneIndex] = useState(0);
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const [isQuickStartOpen, setIsQuickStartOpen] = useState(false);
+  const [isAppearanceOpen, setIsAppearanceOpen] = useState(false);
+  const [uiPrefs, setUiPrefs] = useState<StudioUiPreferences>(() => loadStudioUiPreferences());
+  const [useUiSkinOverride, setUseUiSkinOverride] = useState<boolean>(() => {
+    try {
+      return Boolean(window.localStorage.getItem('shorts_studio_ui_prefs_v1'));
+    } catch {
+      return false;
+    }
+  });
   const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [studioUiTheme, setStudioUiTheme] = useState<StudioUiTheme>(() => {
     try {
@@ -587,6 +672,14 @@ export default function App({
         setIsExportOpen(false);
         return true;
       }
+      if (isQuickStartOpen) {
+        setIsQuickStartOpen(false);
+        return true;
+      }
+      if (isAppearanceOpen) {
+        setIsAppearanceOpen(false);
+        return true;
+      }
       if (isVaultOpen) {
         setIsVaultOpen(false);
         setVaultRefreshTrigger((n) => n + 1);
@@ -632,7 +725,7 @@ export default function App({
       }
       return false;
     });
-  }, [isThumbStudioOpen, isExportOpen, isVaultOpen, isProjectsOpen, isBatchExportOpen, isBrandKitModalOpen, isCalendarOpen, isTranslateVideoOpen, isLockModalOpen, mobileStageMode, tabHistory, activeTab]);
+  }, [isThumbStudioOpen, isExportOpen, isQuickStartOpen, isAppearanceOpen, isVaultOpen, isProjectsOpen, isBatchExportOpen, isBrandKitModalOpen, isCalendarOpen, isTranslateVideoOpen, isLockModalOpen, mobileStageMode, tabHistory, activeTab]);
 
   const handleOpenInteractiveChallengeUrl = useCallback((challengeUrl: string) => {
     try {
@@ -659,7 +752,14 @@ export default function App({
   }, [handleOpenInteractiveChallengeUrl, project]);
 
   useEffect(() => {
+    saveStudioUiPreferences(uiPrefs);
     const root = document.documentElement;
+    if (useUiSkinOverride) {
+      root.classList.remove('theme-midnight', 'theme-emerald');
+      applyStudioUiSkinToDom(uiPrefs.skin);
+      return;
+    }
+    root.removeAttribute('data-studio-skin');
     root.classList.remove('dark', 'theme-midnight', 'theme-emerald');
     if (studioUiTheme === 'darkGold') {
       root.classList.add('dark');
@@ -673,7 +773,7 @@ export default function App({
     } catch {
       // ignore
     }
-  }, [studioUiTheme]);
+  }, [studioUiTheme, uiPrefs, useUiSkinOverride]);
 
   useEffect(() => {
     try {
@@ -847,9 +947,13 @@ export default function App({
       resetHistory(Boolean(options?.markMutated));
       setSelectedLayerId(null);
       setActiveSlideIndex(0);
+      setActiveStorySceneIndex(0);
       setTabHistory([]);
       if (options?.goToSlidesTab) {
         setActiveTab('slides');
+        if (normalized.studioMode === 'storyStudio') {
+          setStoryTab('scenes');
+        }
       }
       setCustomThumbnailBlob(null);
       setCustomThumbnailPreviewUrl(null);
@@ -985,50 +1089,79 @@ export default function App({
     return standaloneBatch.length;
   }, [refreshProjectsList]);
 
-  const handleCreateBlankProject = useCallback(async () => {
-    triggerHaptic('medium');
-    const current = projectRef.current;
-    const wsType = inferProjectWorkspaceType(current);
-    const gameSlideType =
-      wsType === 'viralTrends'
-        ? current.primaryGameType ?? current.slides[0]?.slideType
-        : undefined;
-    const meta = WORKSPACE_TYPES.find((w) => w.id === wsType) ?? WORKSPACE_TYPES[0];
-    const existing = await listProjectsFromStore();
-    const sameWsCount = existing.filter((p) => (p.workspaceType ?? 'quiz4') === wsType).length;
-    const fresh = createWorkspaceProject(
-      wsType,
-      `${meta.shortLabel} ${sameWsCount + 1}`,
-      true,
-      gameSlideType
-    );
-    const boundKit = await getBoundBrandKitForWorkspace(wsType);
-    if (boundKit) {
-      fresh.template = applyBrandKitToTemplate(fresh.template, boundKit);
-      if (typeof boundKit.thinkingDuration === 'number' && boundKit.thinkingDuration > 0) {
-        fresh.timing = { ...fresh.timing, thinkingDuration: boundKit.thinkingDuration };
-      }
-    } else if (wsType !== 'reminder' && wsType !== 'math') {
-      const customDef = await getDefaultCustomPreset();
-      if (customDef) {
-        fresh.template = {
-          ...DEFAULT_TEMPLATE,
-          ...customDef.template,
-        };
-        if (customDef.timing) {
-          fresh.timing = { ...customDef.timing };
+  const handleCreateBlankProject = useCallback(
+    async (customName?: string) => {
+      triggerHaptic('medium');
+      const current = projectRef.current;
+      const wsType = inferProjectWorkspaceType(current);
+      const gameSlideType =
+        wsType === 'viralTrends'
+          ? current.primaryGameType ?? current.slides[0]?.slideType
+          : undefined;
+      const meta = WORKSPACE_TYPES.find((w) => w.id === wsType) ?? WORKSPACE_TYPES[0];
+      const existing = await listProjectsFromStore();
+      const sameWsCount = existing.filter((p) => (p.workspaceType ?? 'quiz4') === wsType).length;
+      const fresh = createWorkspaceProject(
+        wsType,
+        customName?.trim() ? customName.trim() : `${meta.shortLabel} ${sameWsCount + 1}`,
+        true,
+        gameSlideType
+      );
+      const boundKit = await getBoundBrandKitForWorkspace(wsType);
+      if (boundKit) {
+        fresh.template = applyBrandKitToTemplate(fresh.template, boundKit);
+        if (typeof boundKit.thinkingDuration === 'number' && boundKit.thinkingDuration > 0) {
+          fresh.timing = { ...fresh.timing, thinkingDuration: boundKit.thinkingDuration };
         }
-        if (customDef.audio) {
-          fresh.audio = cloneAudioSettings(customDef.audio);
+      } else if (wsType !== 'reminder' && wsType !== 'math') {
+        const customDef = await getDefaultCustomPreset();
+        if (customDef) {
+          fresh.template = {
+            ...DEFAULT_TEMPLATE,
+            ...customDef.template,
+          };
+          if (customDef.timing) {
+            fresh.timing = { ...customDef.timing };
+          }
+          if (customDef.audio) {
+            fresh.audio = cloneAudioSettings(customDef.audio);
+          }
         }
       }
-    }
-    await switchToProject(fresh, {
-      goToSlidesTab: true,
-      markMutated: true,
-      notice: `تم فتح مشروع جديد مستقل داخل قسم «${meta.shortLabel}» (${fresh.name}) ✓`,
-    });
-  }, [switchToProject]);
+      await switchToProject(fresh, {
+        goToSlidesTab: true,
+        markMutated: true,
+        notice: `تم فتح مشروع جديد مستقل داخل قسم «${meta.shortLabel}» (${fresh.name}) ✓`,
+      });
+    },
+    [switchToProject]
+  );
+
+  const handleStartFormatProject = useCallback(
+    async (slideType: SlideType, projectTitle: string) => {
+      triggerHaptic('medium');
+      const fresh = ensureStoryDataOnProject(createDefaultProject());
+      const firstSlide = createStarterSlideForType(slideType, 1);
+      const nextProj: QuizProject = {
+        ...fresh,
+        studioMode: 'quiz',
+        id: createUniqueId('proj'),
+        name: `${projectTitle} · ${new Date().toLocaleDateString('ar')}`,
+        slides: [firstSlide],
+        template:
+          slideType === 'storyScene'
+            ? { ...fresh.template, showBadge: true }
+            : fresh.template,
+        updatedAt: Date.now(),
+      };
+      await switchToProject(nextProj, {
+        goToSlidesTab: true,
+        markMutated: true,
+        notice: `تم إنشاء مشروع «${projectTitle}» ✓`,
+      });
+    },
+    [switchToProject]
+  );
 
   const handleSelectWorkspace = useCallback(
     async (wsType: ProjectWorkspaceType) => {
@@ -1244,13 +1377,115 @@ export default function App({
     [cloudUser, refreshProjectsList, switchToProject]
   );
 
-  const totalDuration = getTotalDuration(
-    project.slides,
-    project.timing,
-    project.audio,
-    project.template
-  );
+  const isStoryStudio = project.studioMode === 'storyStudio';
+  const storyCharacters =
+    project.storyCharacters && project.storyCharacters.length > 0
+      ? project.storyCharacters
+      : BUILTIN_3D_CHARACTERS;
+  const storyScenes =
+    project.storyScenes && project.storyScenes.length > 0
+      ? project.storyScenes
+      : createDefaultStoryScenes();
+  const storySettings = project.storySettings ?? DEFAULT_STORY_CINEMA_SETTINGS;
+  const safeStorySceneIndex = Math.max(0, Math.min(storyScenes.length - 1, activeStorySceneIndex));
+
+  useEffect(() => {
+    setActiveStorySceneIndex((idx) => Math.max(0, Math.min(storyScenes.length - 1, idx)));
+  }, [storyScenes.length]);
+
+  const totalDuration = getProjectTotalDuration(project);
   const canvasDims = getCanvasDimensions(project.template);
+
+  const switchStudioMode = useCallback(
+    (targetMode: StudioMode, targetStoryTab?: StoryTab) => {
+      triggerHaptic('selection');
+      updateProject((prev) => {
+        const ensured = targetMode === 'storyStudio' ? ensureStoryDataOnProject(prev) : prev;
+        return {
+          ...ensured,
+          studioMode: targetMode,
+        };
+      }, true);
+      if (targetMode === 'storyStudio') {
+        setStoryTab(targetStoryTab ?? 'scenes');
+      }
+      setAiNotice(null);
+    },
+    [updateProject]
+  );
+
+  const handleAddStoryScene = useCallback(() => {
+    updateProject((prev) => {
+      const base = ensureStoryDataOnProject(prev);
+      const currentScenes = base.storyScenes ?? [];
+      const nextNum = currentScenes.length + 1;
+      const fallbackCharId = (base.storyCharacters?.[0] || BUILTIN_3D_CHARACTERS[0]).id;
+      const prevScene = currentScenes[currentScenes.length - 1];
+      const newScene: StoryScene = {
+        id: `story-scene-${Date.now()}`,
+        title: `المشهد ${nextNum}`,
+        locationId: prevScene?.locationId || 'loc_ancient_souq',
+        cameraMotion: prevScene?.cameraMotion || 'zoomIn',
+        atmosphere: prevScene?.atmosphere || 'goldenDust',
+        sceneBannerText: '',
+        characterIds:
+          prevScene?.characterIds?.length ? [...prevScene.characterIds] : [fallbackCharId],
+        lines: [
+          {
+            id: `line-${Date.now()}-0`,
+            speakerId: prevScene?.characterIds?.[0] || fallbackCharId,
+            text: 'اكتب سطر الحوار الأول في هذا المشهد...',
+            position: 'center',
+            expression: 'calm',
+            durationSec: 3.5,
+          },
+        ],
+      };
+      const nextScenes = [...currentScenes, newScene];
+      setActiveStorySceneIndex(nextScenes.length - 1);
+      return { ...base, storyScenes: nextScenes };
+    }, true);
+  }, [updateProject]);
+
+  const handleDuplicateStoryScene = useCallback(
+    (idx: number) => {
+      updateProject((prev) => {
+        const base = ensureStoryDataOnProject(prev);
+        const currentScenes = base.storyScenes ?? [];
+        const src = currentScenes[idx];
+        if (!src) return prev;
+        const copy: StoryScene = {
+          ...src,
+          id: `story-scene-${Date.now()}`,
+          title: `${src.title} (نسخة)`,
+          characterIds: [...src.characterIds],
+          lines: src.lines.map((l, li) => ({ ...l, id: `line-${Date.now()}-${li}` })),
+        };
+        const nextScenes = [
+          ...currentScenes.slice(0, idx + 1),
+          copy,
+          ...currentScenes.slice(idx + 1),
+        ];
+        setActiveStorySceneIndex(idx + 1);
+        return { ...base, storyScenes: nextScenes };
+      }, true);
+    },
+    [updateProject]
+  );
+
+  const handleDeleteStoryScene = useCallback(
+    (idx: number) => {
+      updateProject((prev) => {
+        const base = ensureStoryDataOnProject(prev);
+        const currentScenes = base.storyScenes ?? [];
+        if (currentScenes.length <= 1) return prev;
+        const nextScenes = currentScenes.filter((_, i) => i !== idx);
+        setActiveStorySceneIndex((curr) => Math.min(curr, nextScenes.length - 1));
+        return { ...base, storyScenes: nextScenes };
+      }, true);
+    },
+    [updateProject]
+  );
 
   const handleUpdateSlide = useCallback(
     (idx: number, updated: QuestionSlide) => {
@@ -1263,20 +1498,26 @@ export default function App({
     [updateProject]
   );
 
-  const handleAddSlide = useCallback(() => {
-    updateProject((prev) => {
-      const wsType = inferProjectWorkspaceType(prev);
-      const nextNum = prev.slides.length + 1;
-      const preferredSlideType =
-        wsType === 'viralTrends'
-          ? prev.slides[activeSlideIndex]?.slideType ?? prev.slides[0]?.slideType
-          : undefined;
-      const newSlide = createStarterSlideForWorkspace(wsType, nextNum, false, preferredSlideType);
-      const nextSlides = [...prev.slides, newSlide];
-      setActiveSlideIndex(nextSlides.length - 1);
-      return { ...prev, slides: nextSlides };
-    }, true);
-  }, [activeSlideIndex, updateProject]);
+  const handleAddSlide = useCallback(
+    (slideType?: SlideType) => {
+      updateProject((prev) => {
+        const wsType = inferProjectWorkspaceType(prev);
+        const nextNum = prev.slides.length + 1;
+        const preferredSlideType =
+          slideType ??
+          (wsType === 'viralTrends'
+            ? prev.slides[activeSlideIndex]?.slideType ?? prev.slides[0]?.slideType
+            : undefined);
+        const newSlide = slideType
+          ? createStarterSlideForType(slideType, nextNum)
+          : createStarterSlideForWorkspace(wsType, nextNum, false, preferredSlideType);
+        const nextSlides = [...prev.slides, newSlide];
+        setActiveSlideIndex(nextSlides.length - 1);
+        return { ...prev, slides: nextSlides };
+      }, true);
+    },
+    [activeSlideIndex, updateProject]
+  );
 
   const handleDuplicateSlide = useCallback(
     (idx: number) => {
@@ -1386,6 +1627,15 @@ export default function App({
   ];
   const navTabs = studioUiMode === 'simple' ? allNavTabs.filter((t) => t.simple) : allNavTabs;
 
+  const storyNavTabs: { id: StoryTab; label: string; shortLabel: string; icon: typeof Clapperboard }[] = [
+    { id: 'scenes', label: 'المشاهد والحوارات', shortLabel: 'المشاهد', icon: Clapperboard },
+    { id: 'storyCast', label: 'الشخصيات 3D', shortLabel: 'الشخصيات', icon: Users },
+    { id: 'storyLocations', label: 'الأماكن 3D', shortLabel: 'الأماكن', icon: MapPin },
+    { id: 'storyAi', label: 'مؤلف AI', shortLabel: 'مؤلف AI', icon: Sparkles },
+    { id: 'storyLook', label: 'الإخراج والموسيقى', shortLabel: 'الإخراج', icon: Palette },
+    { id: 'youtube', label: 'يوتيوب', shortLabel: 'يوتيوب', icon: Youtube },
+  ];
+
   if (showApkWebBridge) {
     return (
       <ApkWebLoginBridge
@@ -1451,33 +1701,59 @@ export default function App({
           >
             استوديو كويز برو
           </a>
-          <span className="hidden sm:inline text-xs font-bold text-[#00B050] dark:text-[#6ee7b7] truncate whitespace-nowrap max-w-[190px]">
-            · {activeGameMeta ? activeGameMeta.shortLabel : activeWorkspaceMeta.shortLabel}
+          <span className={`hidden sm:inline text-xs font-bold truncate whitespace-nowrap max-w-[190px] ${
+            isStoryStudio ? 'text-amber-400' : 'text-[#00B050] dark:text-[#6ee7b7]'
+          }`}>
+            · {isStoryStudio ? 'وضع القصة 3D' : activeGameMeta ? activeGameMeta.shortLabel : activeWorkspaceMeta.shortLabel}
           </span>
         </div>
 
         {/* Zone 2: Single-line navigation links (Desktop / Tablet) */}
         <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-sm font-semibold text-[var(--pmuted)] overflow-x-auto">
-          {navTabs.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onMouseEnter={() => preloadStudioTab(tab.id)}
-                onFocus={() => preloadStudioTab(tab.id)}
-                onClick={() => navigateToTab(tab.id)}
-                className={`relative py-4 lg:py-5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active ? 'text-[var(--ptxt)] font-bold' : 'hover:text-[var(--ptxt)]'
-                }`}
-              >
-                {tab.label}
-                {active && (
-                  <span className="absolute bottom-0 inset-x-0 h-0.5 bg-[#00B050] rounded-full" />
-                )}
-              </button>
-            );
-          })}
+          {isStoryStudio
+            ? storyNavTabs.map((tab) => {
+                const active = storyTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onMouseEnter={() => preloadStoryTab(tab.id)}
+                    onFocus={() => preloadStoryTab(tab.id)}
+                    onClick={() => {
+                      triggerHaptic('selection');
+                      setStoryTab(tab.id);
+                    }}
+                    className={`relative py-4 lg:py-5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active ? 'text-amber-400 font-bold' : 'hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    {tab.label}
+                    {active && (
+                      <span className="absolute bottom-0 inset-x-0 h-0.5 bg-amber-400 rounded-full" />
+                    )}
+                  </button>
+                );
+              })
+            : navTabs.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onMouseEnter={() => preloadStudioTab(tab.id)}
+                    onFocus={() => preloadStudioTab(tab.id)}
+                    onClick={() => navigateToTab(tab.id)}
+                    className={`relative py-4 lg:py-5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active ? 'text-[var(--ptxt)] font-bold' : 'hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    {tab.label}
+                    {active && (
+                      <span className="absolute bottom-0 inset-x-0 h-0.5 bg-[#00B050] rounded-full" />
+                    )}
+                  </button>
+                );
+              })}
         </nav>
 
         {/* Zone 3: 1 Primary CTA */}
@@ -1504,7 +1780,13 @@ export default function App({
       </header>
 
       {/* Main Studio Workspace: Clean Single-Project Editor + Live Stage (Drawer on-demand) */}
-      <main className="flex-1 flex flex-col lg:grid lg:grid-cols-[440px_1fr] min-h-0 overflow-hidden">
+      <main
+        className={`flex-1 flex flex-col ${
+          uiPrefs.stageSide === 'right'
+            ? 'lg:grid lg:grid-cols-[1fr_440px]'
+            : 'lg:grid lg:grid-cols-[440px_1fr]'
+        } min-h-0 overflow-hidden`}
+      >
         <WorkspaceSidebar
           activeWorkspaceType={activeWorkspaceType}
           activeSlideType={project.primaryGameType ?? project.slides[activeSlideIndex]?.slideType}
@@ -1526,11 +1808,13 @@ export default function App({
 
         {/* Active Editor Panel (Bottom scrollable half on Mobile, Center column on RTL Desktop) */}
         <aside
-          className={`order-2 lg:order-1 ${
+          className={`order-2 ${
+            uiPrefs.stageSide === 'right' ? 'lg:order-2 lg:border-r' : 'lg:order-1 lg:border-l'
+          } ${
             mobileStageMode === 'expanded' ? 'hidden lg:flex' : 'flex flex-1 min-h-0'
-          } flex-col bg-[var(--panel)] lg:border-l border-t lg:border-t-0 border-[var(--pline)] min-h-0`}
+          } flex-col bg-[var(--panel)] border-t lg:border-t-0 border-[var(--pline)] min-h-0`}
         >
-          {/* Unboxed workspace metadata strip + Undo/Redo + Projects + Consolidated Tools Menu */}
+          {/* Unboxed workspace metadata strip + Mode Switcher + Undo/Redo + Projects + Consolidated Tools Menu */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2 lg:px-4 lg:py-2 border-b border-[var(--pline)] text-[11px] lg:text-xs text-[var(--pmuted)] shrink-0">
             <div className="flex items-center gap-1 sm:gap-1.5 truncate min-w-0">
               <button
@@ -1542,16 +1826,19 @@ export default function App({
                 title="فتح مكتبة المشاريع والفصل"
                 className="font-bold text-[var(--ptxt)] hover:text-[#00B050] truncate max-w-[115px] sm:max-w-[155px] cursor-pointer transition-colors"
               >
-                {project.name}
+                {isStoryStudio ? project.storyTitle || project.name : project.name}
               </button>
               <span aria-hidden="true">·</span>
               <span className="shrink-0">
-                {project.slides.length}{' '}
-                {activeWorkspaceType === 'reminder'
-                  ? 'دعاء'
-                  : activeWorkspaceType === 'stickman' || activeWorkspaceType === 'narrative'
-                    ? 'مشهد'
-                    : 'أسئلة'}
+                {isStoryStudio
+                  ? `${storyScenes.length} مشاهد`
+                  : `${project.slides.length} ${
+                      activeWorkspaceType === 'reminder'
+                        ? 'دعاء'
+                        : activeWorkspaceType === 'stickman' || activeWorkspaceType === 'narrative'
+                          ? 'مشهد'
+                          : 'أسئلة'
+                    }`}
               </span>
               <span aria-hidden="true" className="hidden sm:inline">·</span>
               <span className="font-mono-nums hidden sm:inline">
@@ -1562,43 +1849,75 @@ export default function App({
             </div>
 
             <div className="flex items-center flex-wrap gap-1 shrink-0">
-              {/* Simple vs Pro Workspace Mode Pill */}
+              {/* Studio Mode Switcher: Quiz vs Story Studio 3D */}
               <div
                 className="flex items-center border border-[var(--pline)] rounded-lg bg-[var(--surface)] p-0.5 shrink-0"
-                title="تبديل بين الوضع البسيط السريع والوضع المتقدم الكامل"
+                title="التبديل بين استوديو المسابقات واستوديو القصة 3D"
               >
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHaptic('selection');
-                    setStudioUiMode('simple');
-                    if (activeTab === 'avatar' || activeTab === 'audio' || activeTab === 'import') {
-                      setActiveTab('slides');
-                    }
-                  }}
+                  onClick={() => switchStudioMode('quiz')}
                   className={`h-6 px-2 rounded-md text-[10px] font-extrabold transition-colors cursor-pointer ${
-                    studioUiMode === 'simple'
+                    !isStoryStudio
                       ? 'bg-[#00B050] text-white'
                       : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
                   }`}
                 >
-                  بسيط
+                  مسابقات
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHaptic('selection');
-                    setStudioUiMode('pro');
-                  }}
-                  className={`h-6 px-2 rounded-md text-[10px] font-extrabold transition-colors cursor-pointer ${
-                    studioUiMode === 'pro'
-                      ? 'bg-[var(--gold)] text-black'
+                  onClick={() => switchStudioMode('storyStudio')}
+                  className={`flex items-center gap-1 h-6 px-2 rounded-md text-[10px] font-extrabold transition-colors cursor-pointer ${
+                    isStoryStudio
+                      ? 'bg-amber-500 text-slate-950'
                       : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
                   }`}
                 >
-                  متقدم
+                  <Clapperboard className="w-3 h-3 shrink-0" />
+                  <span>قصة 3D</span>
                 </button>
               </div>
+
+              {!isStoryStudio && (
+                /* Simple vs Pro Workspace Mode Pill */
+                <div
+                  className="flex items-center border border-[var(--pline)] rounded-lg bg-[var(--surface)] p-0.5 shrink-0"
+                  title="تبديل بين الوضع البسيط السريع والوضع المتقدم الكامل"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('selection');
+                      setStudioUiMode('simple');
+                      if (activeTab === 'avatar' || activeTab === 'audio' || activeTab === 'import') {
+                        setActiveTab('slides');
+                      }
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10px] font-extrabold transition-colors cursor-pointer ${
+                      studioUiMode === 'simple'
+                        ? 'bg-[#00B050] text-white'
+                        : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    بسيط
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('selection');
+                      setStudioUiMode('pro');
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10px] font-extrabold transition-colors cursor-pointer ${
+                      studioUiMode === 'pro'
+                        ? 'bg-[var(--gold)] text-black'
+                        : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    متقدم
+                  </button>
+                </div>
+              )}
 
               <div className="flex items-center border border-[var(--pline)] rounded-lg bg-[var(--surface)] overflow-hidden">
                 <button
@@ -1688,7 +2007,31 @@ export default function App({
                 </button>
 
                 {isToolsMenuOpen && (
-                  <div className="absolute left-0 top-9 z-40 w-60 p-1.5 rounded-xl bg-[var(--panel)] border border-[var(--pline)] shadow-xl flex flex-col gap-0.5">
+                  <div className="absolute left-0 top-9 z-40 w-64 p-1.5 rounded-xl bg-[var(--panel)] border border-[var(--pline)] shadow-xl flex flex-col gap-0.5 max-h-[75dvh] overflow-y-auto">
+                    <button
+                      type="button"
+                      onMouseEnter={() => void loadQuickStartModal()}
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        setIsQuickStartOpen(true);
+                      }}
+                      className="flex items-center gap-2 w-full px-3 py-2 rounded-lg text-xs font-bold text-[var(--ptxt)] hover:bg-[var(--surface)] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>البدء السريع (اختيار نوع الفيديو)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onMouseEnter={() => void loadStudioAppearanceModal()}
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        setIsAppearanceOpen(true);
+                      }}
+                      className="flex items-center gap-2 w-full px-3 py-2 rounded-lg text-xs font-bold text-[var(--ptxt)] hover:bg-[var(--surface)] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#00B050] shrink-0" />
+                      <span>مظهر وتخطيط الواجهة والشريط</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -1844,12 +2187,13 @@ export default function App({
                       </span>
                       <div className="grid grid-cols-2 gap-1">
                         {STUDIO_UI_THEMES.map((t) => {
-                          const active = studioUiTheme === t.id;
+                          const active = !useUiSkinOverride && studioUiTheme === t.id;
                           return (
                             <button
                               key={t.id}
                               type="button"
                               onClick={() => {
+                                setUseUiSkinOverride(false);
                                 setStudioUiTheme(t.id);
                                 setIsToolsMenuOpen(false);
                               }}
@@ -1894,25 +2238,172 @@ export default function App({
               fallback={
                 <PanelLoadingFallback
                   label={
-                    activeTab === 'slides'
-                      ? 'جارٍ تحميل محرر المشاهد...'
-                      : activeTab === 'layers'
-                        ? 'جارٍ تحميل مدير الطبقات...'
-                        : activeTab === 'ai'
-                          ? 'جارٍ تحميل مولد الذكاء...'
-                          : activeTab === 'avatar'
-                            ? 'جارٍ تحميل تحركات الأفاتار...'
-                            : activeTab === 'template'
-                              ? 'جارٍ تحميل القالب والتصميم...'
-                              : activeTab === 'audio'
-                                ? 'جارٍ تحميل الأصوات والتوقيت...'
-                                : activeTab === 'import'
-                                  ? 'جارٍ تحميل الاستيراد السريع...'
-                                  : 'جارٍ تحميل لوحة نشر يوتيوب...'
+                    isStoryStudio
+                      ? storyTab === 'scenes'
+                        ? 'جارٍ تحميل محرر مشاهد القصة...'
+                        : storyTab === 'storyCast' || storyTab === 'storyLocations'
+                          ? 'جارٍ تحميل الشخصيات والأماكن 3D...'
+                          : storyTab === 'storyAi'
+                            ? 'جارٍ تحميل مؤلف القصص بالذكاء...'
+                            : storyTab === 'storyLook'
+                              ? 'جارٍ تحميل الإخراج والموسيقى...'
+                              : 'جارٍ تحميل لوحة نشر يوتيوب...'
+                      : activeTab === 'slides'
+                        ? 'جارٍ تحميل محرر المشاهد...'
+                        : activeTab === 'layers'
+                          ? 'جارٍ تحميل مدير الطبقات...'
+                          : activeTab === 'ai'
+                            ? 'جارٍ تحميل مولد الذكاء...'
+                            : activeTab === 'avatar'
+                              ? 'جارٍ تحميل تحركات الأفاتار...'
+                              : activeTab === 'template'
+                                ? 'جارٍ تحميل القالب والتصميم...'
+                                : activeTab === 'audio'
+                                  ? 'جارٍ تحميل الأصوات والتوقيت...'
+                                  : activeTab === 'import'
+                                    ? 'جارٍ تحميل الاستيراد السريع...'
+                                    : 'جارٍ تحميل لوحة نشر يوتيوب...'
                   }
                 />
               }
             >
+              {isStoryStudio ? (
+                <>
+                  {storyTab === 'scenes' && (
+                    <StoryScenesPanel
+                      storyTitle={project.storyTitle || project.name}
+                      scenes={storyScenes}
+                      characters={storyCharacters}
+                      activeSceneIndex={safeStorySceneIndex}
+                      onStoryTitleChange={(storyTitle) =>
+                        updateProject((prev) => ({ ...prev, storyTitle }))
+                      }
+                      onSelectScene={setActiveStorySceneIndex}
+                      onScenesChange={(nextScenes) =>
+                        updateProject((prev) => ({ ...prev, storyScenes: nextScenes }))
+                      }
+                      onJumpToLocations={() => setStoryTab('storyLocations')}
+                    />
+                  )}
+
+                  {storyTab === 'storyCast' && (
+                    <StoryCastLocationsPanel
+                      initialFocus="cast"
+                      characters={storyCharacters}
+                      scenes={storyScenes}
+                      activeSceneIndex={safeStorySceneIndex}
+                      onCharactersChange={(nextChars) =>
+                        updateProject((prev) => ({ ...prev, storyCharacters: nextChars }), true)
+                      }
+                      onScenesChange={(nextScenes) =>
+                        updateProject((prev) => ({ ...prev, storyScenes: nextScenes }), true)
+                      }
+                    />
+                  )}
+
+                  {storyTab === 'storyLocations' && (
+                    <StoryCastLocationsPanel
+                      initialFocus="locations"
+                      characters={storyCharacters}
+                      scenes={storyScenes}
+                      activeSceneIndex={safeStorySceneIndex}
+                      onCharactersChange={(nextChars) =>
+                        updateProject((prev) => ({ ...prev, storyCharacters: nextChars }), true)
+                      }
+                      onScenesChange={(nextScenes) =>
+                        updateProject((prev) => ({ ...prev, storyScenes: nextScenes }), true)
+                      }
+                    />
+                  )}
+
+                  {storyTab === 'storyAi' && (
+                    <StoryAiGeneratorPanel
+                      characters={storyCharacters}
+                      onApplyGeneratedStory={(payload) => {
+                        updateProject((prev) => {
+                          const ensured = ensureStoryDataOnProject(prev);
+                          return {
+                            ...ensured,
+                            studioMode: 'storyStudio',
+                            storyTitle: payload.storyTitle,
+                            storyScenes: payload.scenes,
+                            storySettings: {
+                              ...(ensured.storySettings ?? DEFAULT_STORY_CINEMA_SETTINGS),
+                              endMoralTitle: payload.endMoralTitle,
+                              endMoralSubtitle: payload.endMoralSubtitle,
+                            },
+                          };
+                        }, true);
+                        setActiveStorySceneIndex(0);
+                        setStoryTab('scenes');
+                      }}
+                    />
+                  )}
+
+                  {storyTab === 'storyLook' && (
+                    <StoryTemplateAudioPanel
+                      storySettings={storySettings}
+                      template={project.template}
+                      audio={project.audio}
+                      timing={project.timing}
+                      onStorySettingsChange={(nextStorySettings) =>
+                        updateProject((prev) => ({ ...prev, storySettings: nextStorySettings }))
+                      }
+                      onTemplateChange={(nextTemplate) =>
+                        updateProject((prev) => ({ ...prev, template: nextTemplate }))
+                      }
+                      onAudioChange={(nextAudio) =>
+                        updateProject((prev) => ({ ...prev, audio: nextAudio }), true)
+                      }
+                      onTimingChange={(nextTiming) =>
+                        updateProject((prev) => ({ ...prev, timing: nextTiming }))
+                      }
+                    />
+                  )}
+
+                  {storyTab === 'youtube' && (
+                    <YouTubePublishPanel
+                      project={project}
+                      publishKit={publishKit}
+                      tagsInput={tagsInput}
+                      onUpdatePublishKit={handleUpdatePublishKit}
+                      onUpdateTagsInput={handleUpdateTagsInput}
+                      onResetDefaultKit={handleResetDefaultKit}
+                      ytConnected={ytConnected}
+                      ytChannel={ytChannel}
+                      ytEmail={ytEmail}
+                      ytPlaylists={ytPlaylists}
+                      selectedPlaylistId={selectedPlaylistId}
+                      onSelectPlaylistId={setSelectedPlaylistId}
+                      ytPrivacy={ytPrivacy}
+                      onChangePrivacy={setYtPrivacy}
+                      ytUseSchedule={ytUseSchedule}
+                      onChangeUseSchedule={setYtUseSchedule}
+                      ytScheduleLocal={ytScheduleLocal}
+                      onChangeScheduleLocal={setYtScheduleLocal}
+                      ytAutoPostComment={ytAutoPostComment}
+                      onChangeAutoPostComment={setYtAutoPostComment}
+                      isConnectingYt={isConnectingYt}
+                      ytAuthError={ytAuthError}
+                      onConnectYouTube={() => void handleConnectYouTube()}
+                      onDisconnectYouTube={() => void handleDisconnectYouTube()}
+                      onOpenExport={() => {
+                        try {
+                          soundEngine.getContext();
+                        } catch {
+                          // ignore
+                        }
+                        setIsExportOpen(true);
+                      }}
+                      customThumbnailPreviewUrl={customThumbnailPreviewUrl}
+                      onOpenThumbnailStudio={() => setIsThumbStudioOpen(true)}
+                      onOpenCalendar={() => setIsCalendarOpen(true)}
+                      onPreviewInteractiveChallenge={handleOpenInteractiveChallengeUrl}
+                    />
+                  )}
+                </>
+              ) : (
+                <>
               {activeTab === 'slides' && (
                 <SlidesEditorPanel
                   slides={project.slides}
@@ -2182,13 +2673,17 @@ export default function App({
                   onPreviewInteractiveChallenge={handleOpenInteractiveChallengeUrl}
                 />
               )}
+                </>
+              )}
             </Suspense>
           </div>
         </aside>
 
-        {/* Live Stage (Docked Top on Mobile, Left Column on RTL Desktop) */}
+        {/* Live Stage (Docked Top on Mobile, Configurable Side on RTL Desktop + Bottom Storyboard) */}
         <section
-          className={`order-1 lg:order-2 flex flex-col items-center justify-center bg-[var(--page)] overflow-hidden ${
+          className={`order-1 ${
+            uiPrefs.stageSide === 'right' ? 'lg:order-1' : 'lg:order-2'
+          } flex flex-col items-center justify-between bg-[var(--page)] overflow-hidden ${
             mobileStageMode === 'expanded'
               ? 'flex-1 min-h-0'
               : mobileStageMode === 'collapsed'
@@ -2196,40 +2691,80 @@ export default function App({
               : 'h-[215px] sm:h-[260px] shrink-0 lg:h-auto lg:flex-1 lg:min-h-0'
           }`}
         >
-          <Suspense fallback={<StageLoadingFallback />}>
-            <ShortsPreviewStage
-              key={project.id}
-              slides={project.slides}
-              activeSlideIndex={activeSlideIndex}
-              template={project.template}
-              timing={project.timing}
-              audio={project.audio}
-              isExporting={isExportOpen}
-              mobileStageMode={mobileStageMode}
-              onChangeMobileStageMode={setMobileStageMode}
-              onToggleSafeGuides={() => {
-                triggerHaptic('light');
-                updateProject(
-                  (prev) => ({
-                    ...prev,
-                    template: {
-                      ...prev.template,
-                      showSafeGuides: !prev.template.showSafeGuides,
-                    },
-                  }),
-                  true
-                );
-              }}
-              onToggleAspectRatio={handleToggleAspectRatio}
-              onCycleChannelTheme={handleCycleChannelTheme}
-              onActiveSlideChange={setActiveSlideIndex}
-              selectedLayerId={selectedLayerId}
-              onSelectLayer={setSelectedLayerId}
-              onUpdateTemplate={(nextTemplate) =>
-                updateProject((prev) => ({ ...prev, template: nextTemplate }))
-              }
-            />
-          </Suspense>
+          <div className="flex-1 w-full min-h-0 flex items-center justify-center overflow-hidden">
+            <Suspense fallback={<StageLoadingFallback />}>
+              <ShortsPreviewStage
+                key={project.id}
+                slides={project.slides}
+                activeSlideIndex={activeSlideIndex}
+                template={project.template}
+                timing={project.timing}
+                audio={project.audio}
+                storyProject={isStoryStudio ? project : undefined}
+                activeStorySceneIndex={safeStorySceneIndex}
+                onActiveStorySceneChange={setActiveStorySceneIndex}
+                isExporting={isExportOpen}
+                mobileStageMode={mobileStageMode}
+                onChangeMobileStageMode={setMobileStageMode}
+                onToggleSafeGuides={() => {
+                  triggerHaptic('light');
+                  updateProject(
+                    (prev) => ({
+                      ...prev,
+                      template: {
+                        ...prev.template,
+                        showSafeGuides: !prev.template.showSafeGuides,
+                      },
+                    }),
+                    true
+                  );
+                }}
+                onToggleAspectRatio={handleToggleAspectRatio}
+                onCycleChannelTheme={handleCycleChannelTheme}
+                onActiveSlideChange={setActiveSlideIndex}
+                selectedLayerId={selectedLayerId}
+                onSelectLayer={setSelectedLayerId}
+                onUpdateTemplate={(nextTemplate) =>
+                  updateProject((prev) => ({ ...prev, template: nextTemplate }))
+                }
+              />
+            </Suspense>
+          </div>
+
+          {uiPrefs.showStoryboard && (
+            <div className="hidden lg:flex w-full justify-center px-3 pb-2.5 shrink-0">
+              <Suspense fallback={null}>
+                {isStoryStudio ? (
+                  <div className="w-full rounded-xl overflow-hidden border border-[var(--pline)]">
+                    <StoryStoryboardBar
+                      scenes={storyScenes}
+                      characters={storyCharacters}
+                      activeSceneIndex={safeStorySceneIndex}
+                      timing={project.timing}
+                      storySettings={storySettings}
+                      template={project.template}
+                      onSelectScene={setActiveStorySceneIndex}
+                      onAddScene={handleAddStoryScene}
+                      onDuplicateScene={handleDuplicateStoryScene}
+                      onDeleteScene={handleDeleteStoryScene}
+                    />
+                  </div>
+                ) : (
+                  <StudioStoryboardBar
+                    slides={project.slides}
+                    activeSlideIndex={activeSlideIndex}
+                    timing={project.timing}
+                    audio={project.audio}
+                    template={project.template}
+                    onSelectSlide={setActiveSlideIndex}
+                    onAddSlide={handleAddSlide}
+                    onDuplicateSlide={handleDuplicateSlide}
+                    onDeleteSlide={handleDeleteSlide}
+                  />
+                )}
+              </Suspense>
+            </div>
+          )}
         </section>
       </main>
 
@@ -2237,51 +2772,80 @@ export default function App({
       <nav
         aria-label="أقسام الاستوديو"
         className={`md:hidden ${
-          studioUiMode === 'simple'
-            ? 'grid grid-cols-5'
-            : 'flex items-stretch overflow-x-auto [&>button]:flex-1 [&>button]:min-w-[46px]'
+          isStoryStudio
+            ? 'grid grid-cols-6'
+            : studioUiMode === 'simple'
+              ? 'grid grid-cols-5'
+              : 'flex items-stretch overflow-x-auto [&>button]:flex-1 [&>button]:min-w-[46px]'
         } border-t border-[var(--pline)] bg-[var(--panel)] shrink-0 pb-[env(safe-area-inset-bottom)]`}
       >
-        {[
-          { id: 'slides', label: 'المشاهد', icon: LayoutGrid, simple: true },
-          { id: 'layers', label: 'الطبقات', icon: Layers, simple: true },
-          { id: 'ai', label: 'ذكاء', icon: Sparkles, simple: true },
-          ...(activeWorkspaceType !== 'reminder'
-            ? [{ id: 'avatar', label: 'الأفاتار', icon: Bot }]
-            : []),
-          { id: 'template', label: 'القالب', icon: Palette, simple: true },
-          { id: 'audio', label: 'الأصوات', icon: Music },
-          { id: 'import', label: 'استيراد', icon: Film },
-          { id: 'youtube', label: 'يوتيوب', icon: Youtube, simple: true },
-        ]
-          .filter((t) => studioUiMode === 'pro' || t.simple)
-          .map((t) => {
-          const Icon = t.icon;
-          const active = activeTab === t.id && mobileStageMode !== 'expanded';
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                navigateToTab(t.id as StudioTab);
-                if (mobileStageMode === 'expanded') {
-                  setMobileStageMode('compact');
-                }
-              }}
-              className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-bold transition-colors cursor-pointer ${
-                active
-                  ? 'text-[#00B050] dark:text-[#6ee7b7]'
-                  : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
-              }`}
-            >
-              {active && (
-                <span className="absolute top-0 inset-x-2 h-0.5 rounded-b-full bg-[#00B050]" />
-              )}
-              <Icon className="w-4 h-4" />
-              <span className="whitespace-nowrap">{t.label}</span>
-            </button>
-          );
-        })}
+        {isStoryStudio
+          ? storyNavTabs.map((t) => {
+              const Icon = t.icon;
+              const active = storyTab === t.id && mobileStageMode !== 'expanded';
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('selection');
+                    setStoryTab(t.id);
+                    if (mobileStageMode === 'expanded') {
+                      setMobileStageMode('compact');
+                    }
+                  }}
+                  className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-bold transition-colors cursor-pointer ${
+                    active ? 'text-amber-400' : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute top-0 inset-x-2 h-0.5 rounded-b-full bg-amber-400" />
+                  )}
+                  <Icon className="w-4 h-4" />
+                  <span className="whitespace-nowrap">{t.shortLabel}</span>
+                </button>
+              );
+            })
+          : [
+              { id: 'slides', label: 'المشاهد', icon: LayoutGrid, simple: true },
+              { id: 'layers', label: 'الطبقات', icon: Layers, simple: true },
+              { id: 'ai', label: 'ذكاء', icon: Sparkles, simple: true },
+              ...(activeWorkspaceType !== 'reminder'
+                ? [{ id: 'avatar', label: 'الأفاتار', icon: Bot }]
+                : []),
+              { id: 'template', label: 'القالب', icon: Palette, simple: true },
+              { id: 'audio', label: 'الأصوات', icon: Music },
+              { id: 'import', label: 'استيراد', icon: Film },
+              { id: 'youtube', label: 'يوتيوب', icon: Youtube, simple: true },
+            ]
+              .filter((t) => studioUiMode === 'pro' || t.simple)
+              .map((t) => {
+                const Icon = t.icon;
+                const active = activeTab === t.id && mobileStageMode !== 'expanded';
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      navigateToTab(t.id as StudioTab);
+                      if (mobileStageMode === 'expanded') {
+                        setMobileStageMode('compact');
+                      }
+                    }}
+                    className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-bold transition-colors cursor-pointer ${
+                      active
+                        ? 'text-[#00B050] dark:text-[#6ee7b7]'
+                        : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute top-0 inset-x-2 h-0.5 rounded-b-full bg-[#00B050]" />
+                    )}
+                    <Icon className="w-4 h-4" />
+                    <span className="whitespace-nowrap">{t.label}</span>
+                  </button>
+                );
+              })}
       </nav>
 
       {/* Video Export Modal */}
@@ -2542,6 +3106,47 @@ export default function App({
                 markMutated: true,
                 notice,
               });
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Quick Start Hub Modal */}
+      {isQuickStartOpen && (
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <QuickStartModal
+            isOpen={isQuickStartOpen}
+            onClose={() => setIsQuickStartOpen(false)}
+            currentProjectName={isStoryStudio ? project.storyTitle || project.name : project.name}
+            onGoToAiTab={() => {
+              if (isStoryStudio) {
+                switchStudioMode('quiz');
+              }
+              navigateToTab('ai');
+            }}
+            onStartFormatProject={(slideType, projectTitle) => {
+              void handleStartFormatProject(slideType, projectTitle);
+            }}
+            onStartStoryMode={(targetTab) => switchStudioMode('storyStudio', targetTab)}
+            onOpenVault={() => setIsVaultOpen(true)}
+            onOpenProjects={() => setIsProjectsOpen(true)}
+            onCreateBlankProject={(customName) => {
+              void handleCreateBlankProject(customName);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Studio UI Appearance & Workspace Layout Modal */}
+      {isAppearanceOpen && (
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <StudioAppearanceModal
+            isOpen={isAppearanceOpen}
+            onClose={() => setIsAppearanceOpen(false)}
+            prefs={uiPrefs}
+            onUpdatePrefs={(next) => {
+              setUseUiSkinOverride(true);
+              setUiPrefs(next);
             }}
           />
         </Suspense>
