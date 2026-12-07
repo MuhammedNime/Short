@@ -19,11 +19,47 @@ import {
   getTotalDuration,
   getVoiceSpeedRate,
   isNarrativeSlideType,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 import {
   decodeAiPresenterAudioBuffer,
   getAiPresenterPlaybackWindows,
 } from '../canvas/aiPresenterMedia';
+
+/**
+ * Computes a clean RMS loudness normalization gain factor for a speech/narration AudioBuffer.
+ * Quiet microphone recordings are gently boosted (up to 2.2x) while hot TTS clips are attenuated (down to 0.4x),
+ * returning 1.0 on near-silent buffers so background noise isn't amplified.
+ */
+export function computeVoiceNormalizationGain(
+  buffer: Pick<AudioBuffer, 'numberOfChannels' | 'length' | 'getChannelData'>,
+  targetRms = 0.14
+): number {
+  const chCount = Math.max(0, buffer.numberOfChannels | 0);
+  const len = Math.max(0, buffer.length | 0);
+  if (chCount === 0 || len === 0) return 1;
+
+  // Stride sampling keeps long-form offline prep ultra-fast (<1ms per clip)
+  const stride = Math.max(1, Math.floor(len / 8000));
+  let sumSq = 0;
+  let samples = 0;
+  for (let ch = 0; ch < chCount; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < len; i += stride) {
+      const v = data[i];
+      if (Number.isFinite(v)) {
+        sumSq += v * v;
+        samples++;
+      }
+    }
+  }
+  if (samples === 0) return 1;
+  const rms = Math.sqrt(sumSq / samples);
+  // Ignore pure silence / digital noise floor below ~-48 dBFS
+  if (!Number.isFinite(rms) || rms < 0.004) return 1;
+  const safeTarget = Number.isFinite(targetRms) && targetRms > 0.01 ? targetRms : 0.14;
+  return Math.max(0.4, Math.min(2.2, safeTarget / rms));
+}
 
 export const BUILTIN_SFX_OPTIONS: { id: BuiltInSfxId; label: string }[] = [
   { id: 'none', label: 'بدون صوت' },
@@ -490,6 +526,9 @@ class SoundEngine {
     if (template?.endCardAudio?.dataUrl) {
       tasks.push(this.decodeDataUrl(template.endCardAudio.dataUrl, targetCtx));
     }
+    if (template?.midEngagementAudio?.dataUrl) {
+      tasks.push(this.decodeDataUrl(template.midEngagementAudio.dataUrl, targetCtx));
+    }
 
     for (const slide of slides) {
       if (slide.voiceover?.question?.dataUrl) {
@@ -500,6 +539,9 @@ class SoundEngine {
       }
       if (slide.voiceover?.explanation?.dataUrl) {
         tasks.push(this.decodeDataUrl(slide.voiceover.explanation.dataUrl, targetCtx));
+      }
+      if (slide.voiceover?.engagement?.dataUrl) {
+        tasks.push(this.decodeDataUrl(slide.voiceover.engagement.dataUrl, targetCtx));
       }
       slide.voiceover?.options?.forEach((clip) => {
         if (clip?.dataUrl) {
@@ -530,6 +572,7 @@ class SoundEngine {
       const q = syncClip(s.voiceover.question);
       const ans = syncClip(s.voiceover.answer);
       const exp = syncClip(s.voiceover.explanation);
+      const eng = syncClip(s.voiceover.engagement);
       const opts = s.voiceover.options
         ? ([
             syncClip(s.voiceover.options[0]),
@@ -550,6 +593,7 @@ class SoundEngine {
           question: q,
           answer: ans,
           explanation: exp,
+          engagement: eng,
           options: opts,
         },
       };
@@ -584,7 +628,9 @@ class SoundEngine {
     };
 
     const syncedTemplate: TemplateSettings =
-      template.introHookAudio?.dataUrl || template.endCardAudio?.dataUrl
+      template.introHookAudio?.dataUrl ||
+      template.endCardAudio?.dataUrl ||
+      template.midEngagementAudio?.dataUrl
         ? {
             ...template,
             ...(template.introHookAudio?.dataUrl
@@ -592,6 +638,9 @@ class SoundEngine {
               : {}),
             ...(template.endCardAudio?.dataUrl
               ? { endCardAudio: syncClip(template.endCardAudio) }
+              : {}),
+            ...(template.midEngagementAudio?.dataUrl
+              ? { midEngagementAudio: syncClip(template.midEngagementAudio) }
               : {}),
           }
         : template;
@@ -2265,6 +2314,38 @@ class SoundEngine {
             }
           }
         }
+        if (sched.tEngagementStart !== undefined) {
+          const engMeta = resolveSlideEngagementCta(
+            slide,
+            sched.slideIndex,
+            activeSlides.length,
+            template
+          );
+          const engBuf = lookupBuf(engMeta.audioClip?.dataUrl);
+          const tEng = base + sched.tEngagementStart;
+          const engMaxEnd = Math.min(totalDuration, nextSlideStart - 0.02);
+          if (tEng < engMaxEnd - 0.08) {
+            this.playBuiltInSfx(
+              'bellDing',
+              engBuf ? 0.28 : 0.42,
+              offline,
+              limiter,
+              tEng,
+              false,
+              timing.suspenseDuration,
+              Math.min(0.45, engMaxEnd - tEng)
+            );
+            if (engBuf) {
+              voiceQueue.push({
+                start: tEng,
+                buffer: engBuf,
+                volume: 1,
+                maxEnd: engMaxEnd,
+                playbackRate: voiceRate,
+              });
+            }
+          }
+        }
         continue;
       }
 
@@ -2424,6 +2505,11 @@ class SoundEngine {
         );
       }
 
+      const revealUpperBound =
+        sched.tEngagementStart !== undefined
+          ? Math.min(nextSlideStart, base + sched.tEngagementStart)
+          : nextSlideStart;
+
       const ansBuf = lookupBuf(slide?.voiceover?.answer?.dataUrl);
       const expBuf = lookupBuf(slide?.voiceover?.explanation?.dataUrl);
       if (!isCliffhangerSlide) {
@@ -2432,7 +2518,7 @@ class SoundEngine {
             start: effectiveRevealTime,
             buffer: ansBuf,
             volume: 1,
-            maxEnd: Math.min(totalDuration, nextSlideStart - 0.02),
+            maxEnd: Math.min(totalDuration, revealUpperBound - 0.02),
             playbackRate: voiceRate,
           });
         } else {
@@ -2442,7 +2528,7 @@ class SoundEngine {
             audio.correctReveal,
             lookupBuf(audio.correctReveal.customDataUrl),
             effectiveRevealTime,
-            Math.min(totalDuration, nextSlideStart - 0.03),
+            Math.min(totalDuration, revealUpperBound - 0.03),
             false,
             susDur
           );
@@ -2450,7 +2536,7 @@ class SoundEngine {
 
         if (expBuf) {
           const expStart = effectiveRevealTime + (ansBuf ? ansBuf.duration / voiceRate + 0.15 : 0.45);
-          const expMaxEnd = Math.min(totalDuration, nextSlideStart - 0.02);
+          const expMaxEnd = Math.min(totalDuration, revealUpperBound - 0.02);
           if (expStart < expMaxEnd - 0.08) {
             voiceQueue.push({
               start: expStart,
@@ -2466,17 +2552,50 @@ class SoundEngine {
           template.showExplanationOnReveal !== false
         ) {
           const expSfxTime = effectiveRevealTime + 0.45;
-          if (expSfxTime < nextSlideStart - 0.25) {
+          if (expSfxTime < revealUpperBound - 0.25) {
             this.scheduleSlotInOffline(
               offline,
               limiter,
               audio.explanationReveal,
               lookupBuf(audio.explanationReveal.customDataUrl),
               expSfxTime,
-              Math.min(totalDuration, nextSlideStart - 0.04),
+              Math.min(totalDuration, revealUpperBound - 0.04),
               false,
               susDur
             );
+          }
+        }
+      }
+
+      if (sched.tEngagementStart !== undefined) {
+        const engMeta = resolveSlideEngagementCta(
+          slide,
+          sched.slideIndex,
+          activeSlides.length,
+          template
+        );
+        const engBuf = lookupBuf(engMeta.audioClip?.dataUrl);
+        const tEng = base + sched.tEngagementStart;
+        const engMaxEnd = Math.min(totalDuration, nextSlideStart - 0.02);
+        if (tEng < engMaxEnd - 0.08) {
+          this.playBuiltInSfx(
+            'bellDing',
+            engBuf ? 0.28 : 0.42,
+            offline,
+            limiter,
+            tEng,
+            false,
+            susDur,
+            Math.min(0.45, engMaxEnd - tEng)
+          );
+          if (engBuf) {
+            voiceQueue.push({
+              start: tEng,
+              buffer: engBuf,
+              volume: 1,
+              maxEnd: engMaxEnd,
+              playbackRate: voiceRate,
+            });
           }
         }
       }
@@ -2562,10 +2681,14 @@ class SoundEngine {
       const rate = curr.playbackRate ?? 1;
       const effectiveEnd = Math.min(curr.start + curr.buffer.duration / rate, hardEnd);
       if (effectiveEnd > curr.start + 0.04) {
+        const rmsGain =
+          template.autoLevelAudio !== false
+            ? computeVoiceNormalizationGain(curr.buffer, 0.14)
+            : 1;
         this.scheduleBufferWithEnvelope(
           offline,
           curr.buffer,
-          curr.volume,
+          curr.volume * rmsGain,
           limiter,
           curr.start,
           effectiveEnd,

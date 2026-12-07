@@ -21,6 +21,7 @@ import {
   getTotalDuration,
   getVoiceSpeedRate,
   isNarrativeSlideType,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 import {
   TimelineSoundEvent,
@@ -28,6 +29,7 @@ import {
   ensureQuizFontsLoaded,
   preloadTemplateBackground,
   preloadTimerVideo,
+  pruneRendererCaches,
   renderQuizFrame,
 } from './quizRenderer';
 import {
@@ -347,11 +349,30 @@ function buildScheduledAudioPlan(
                 end: tBeat + Math.min(clipDur, maxDur),
               });
             }
-          } else if (tBeat < nextSlideStart - 0.1) {
+            } else if (tBeat < nextSlideStart - 0.1) {
             events.push({
               time: tBeat,
               maxDuration: Math.max(0.12, Math.min(0.35, nextSlideStart - tBeat - 0.02)),
               event: { type: 'narrativeBeat', slideIndex: sIdx, optionIndex: bIdx },
+            });
+          }
+        }
+      }
+      if (sched.tEngagementStart !== undefined) {
+        const engMeta = resolveSlideEngagementCta(slide, sIdx, slides.length, template);
+        const tEng = base + sched.tEngagementStart;
+        const engMaxDur = Math.max(0.25, nextSlideStart - tEng - 0.02);
+        if (tEng < nextSlideStart - 0.08) {
+          events.push({
+            time: tEng,
+            maxDuration: engMaxDur,
+            event: { type: 'engagementCta', slideIndex: sIdx },
+          });
+          const engDurScaled = (engMeta.audioClip?.duration ?? 0) / voiceRate;
+          if (engMeta.audioClip?.dataUrl && engDurScaled > 0.2) {
+            speechIntervals.push({
+              start: tEng,
+              end: tEng + Math.min(engDurScaled, engMaxDur),
             });
           }
         }
@@ -430,23 +451,28 @@ function buildScheduledAudioPlan(
       });
     }
 
+    const revealUpperBound =
+      sched.tEngagementStart !== undefined
+        ? Math.min(nextSlideStart, base + sched.tEngagementStart)
+        : nextSlideStart;
+
     events.push({
       time: tReveal,
-      maxDuration: Math.max(0.25, nextSlideStart - tReveal - 0.03),
+      maxDuration: Math.max(0.25, revealUpperBound - tReveal - 0.03),
       event: { type: 'correctReveal', slideIndex: sIdx },
     });
     const ansVoiceScaled = (slide?.voiceover?.answer?.duration ?? 0) / voiceRate;
     if (slide?.voiceover?.answer?.dataUrl && ansVoiceScaled > 0.2) {
       speechIntervals.push({
         start: tReveal,
-        end: Math.min(nextSlideStart - 0.02, tReveal + ansVoiceScaled),
+        end: Math.min(revealUpperBound - 0.02, tReveal + ansVoiceScaled),
       });
     }
     const expVoiceScaled = (slide?.voiceover?.explanation?.duration ?? 0) / voiceRate;
     if (slide?.voiceover?.explanation?.dataUrl && expVoiceScaled > 0.2) {
       const expStart =
         tReveal + (slide?.voiceover?.answer?.dataUrl ? ansVoiceScaled + 0.15 : 0.45);
-      const expEnd = Math.min(nextSlideStart - 0.02, expStart + expVoiceScaled);
+      const expEnd = Math.min(revealUpperBound - 0.02, expStart + expVoiceScaled);
       if (expEnd > expStart + 0.1) {
         speechIntervals.push({ start: expStart, end: expEnd });
       }
@@ -456,12 +482,32 @@ function buildScheduledAudioPlan(
       template.showExplanationOnReveal !== false
     ) {
       const expSfxTime = tReveal + 0.45;
-      if (expSfxTime < nextSlideStart - 0.25) {
+      if (expSfxTime < revealUpperBound - 0.25) {
         events.push({
           time: expSfxTime,
-          maxDuration: Math.max(0.15, Math.min(0.85, nextSlideStart - expSfxTime - 0.04)),
+          maxDuration: Math.max(0.15, Math.min(0.85, revealUpperBound - expSfxTime - 0.04)),
           event: { type: 'explanationReveal', slideIndex: sIdx },
         });
+      }
+    }
+
+    if (sched.tEngagementStart !== undefined) {
+      const engMeta = resolveSlideEngagementCta(slide, sIdx, slides.length, template);
+      const tEng = base + sched.tEngagementStart;
+      const engMaxDur = Math.max(0.25, nextSlideStart - tEng - 0.02);
+      if (tEng < nextSlideStart - 0.08) {
+        events.push({
+          time: tEng,
+          maxDuration: engMaxDur,
+          event: { type: 'engagementCta', slideIndex: sIdx },
+        });
+        const engDurScaled = (engMeta.audioClip?.duration ?? 0) / voiceRate;
+        if (engMeta.audioClip?.dataUrl && engDurScaled > 0.2) {
+          speechIntervals.push({
+            start: tEng,
+            end: tEng + Math.min(engDurScaled, engMaxDur),
+          });
+        }
       }
     }
   }
@@ -909,6 +955,10 @@ async function encodeWithWebCodecsPlan(
         videoEncoder.encode(videoFrame, { keyFrame: frameIdx % 60 === 0 });
       } finally {
         videoFrame.close();
+      }
+
+      if (frameIdx > 0 && frameIdx % 900 === 0) {
+        pruneRendererCaches();
       }
 
       const nowPerf = performance.now();
@@ -1764,6 +1814,31 @@ async function exportQuizVideoCore(
               false,
               maxDur
             );
+          } else if (ev.type === 'engagementCta') {
+            const engMeta = resolveSlideEngagementCta(slide, ev.slideIndex, sSlides.length, sTemplate);
+            const hasEngVoice = Boolean(engMeta.audioClip?.dataUrl) && !aiOwnsVoice;
+            soundEngine.playBuiltInSfx(
+              'bellDing',
+              hasEngVoice ? 0.28 : 0.42,
+              sharedAudioCtx,
+              audioDest,
+              when,
+              false,
+              timing.suspenseDuration,
+              Math.min(0.45, maxDur ?? 0.45)
+            );
+            if (hasEngVoice && engMeta.audioClip) {
+              void soundEngine.playClip(
+                engMeta.audioClip,
+                1,
+                audioDest,
+                sharedAudioCtx,
+                when,
+                'voice',
+                maxDur,
+                voiceRate
+              );
+            }
           } else if (ev.type === 'endCardEnter') {
             const hasEndVoice = Boolean(sTemplate.endCardAudio?.dataUrl) && !aiOwnsVoice;
             if (sAudio.endCardEnter) {

@@ -54,12 +54,17 @@ import {
   setClawatarLivePlaybackState,
 } from '../clawatar/quizBridge';
 import {
+  dragTargetToLayerId,
+  isLayerLocked,
+} from '../layers/studioLayers';
+import {
   AudioSettings,
   AudioSlotConfig,
   AvatarManualStateId,
   DEFAULT_AUDIO,
   PresenterPoseId,
   QuestionSlide,
+  StudioLayerId,
   TemplateSettings,
   TimingSettings,
   computeProjectTimeline,
@@ -69,6 +74,7 @@ import {
   getSlidesContentDuration,
   getTotalDuration,
   getVoiceSpeedRate,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 
 interface ShortsPreviewStageProps {
@@ -85,6 +91,8 @@ interface ShortsPreviewStageProps {
   onCycleChannelTheme: () => void;
   onActiveSlideChange?: (idx: number) => void;
   onUpdateTemplate?: (next: TemplateSettings) => void;
+  selectedLayerId?: StudioLayerId | null;
+  onSelectLayer?: (id: StudioLayerId | null) => void;
 }
 
 type StagePhaseId = 'intro' | 'question' | 'opt1' | 'opt4' | 'timer' | 'suspense' | 'reveal' | 'end';
@@ -127,6 +135,7 @@ function applyExactClipDurations(
     if (!s.voiceover) return s;
     const q = syncClip(s.voiceover.question);
     const ans = syncClip(s.voiceover.answer);
+    const eng = syncClip(s.voiceover.engagement);
     const opts = s.voiceover.options
       ? ([
           syncClip(s.voiceover.options[0]),
@@ -147,7 +156,12 @@ function applyExactClipDurations(
         opts[1] !== s.voiceover.options[1] ||
         opts[2] !== s.voiceover.options[2] ||
         opts[3] !== s.voiceover.options[3]);
-    if (q !== s.voiceover.question || ans !== s.voiceover.answer || optsChanged) {
+    if (
+      q !== s.voiceover.question ||
+      ans !== s.voiceover.answer ||
+      eng !== s.voiceover.engagement ||
+      optsChanged
+    ) {
       slidesChanged = true;
       return {
         ...s,
@@ -155,6 +169,7 @@ function applyExactClipDurations(
           ...s.voiceover,
           question: q,
           answer: ans,
+          engagement: eng,
           options: opts,
         },
       };
@@ -186,12 +201,16 @@ function applyExactClipDurations(
 
   const nextIntroHookAudio = syncClip(template.introHookAudio);
   const nextEndCardAudio = syncClip(template.endCardAudio);
+  const nextMidEngagementAudio = syncClip(template.midEngagementAudio);
   const nextTemplate =
-    nextIntroHookAudio !== template.introHookAudio || nextEndCardAudio !== template.endCardAudio
+    nextIntroHookAudio !== template.introHookAudio ||
+    nextEndCardAudio !== template.endCardAudio ||
+    nextMidEngagementAudio !== template.midEngagementAudio
       ? {
           ...template,
           introHookAudio: nextIntroHookAudio,
           endCardAudio: nextEndCardAudio,
+          midEngagementAudio: nextMidEngagementAudio,
         }
       : template;
 
@@ -225,6 +244,8 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
   onCycleChannelTheme,
   onActiveSlideChange,
   onUpdateTemplate,
+  selectedLayerId = null,
+  onSelectLayer,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
@@ -236,6 +257,16 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
   const [dragMode, setDragMode] = useState(false);
   const [activeDragTarget, setActiveDragTarget] = useState<DragTargetId | null>(null);
   const [hookLoopActive, setHookLoopActive] = useState(false);
+
+  const selectedDragTarget: DragTargetId | null =
+    selectedLayerId === 'badge' ||
+    selectedLayerId === 'question' ||
+    selectedLayerId === 'options' ||
+    selectedLayerId === 'timer' ||
+    selectedLayerId === 'brand' ||
+    selectedLayerId === 'presenter'
+      ? selectedLayerId
+      : null;
 
   const { width: canvasW, height: canvasH } = getCanvasDimensions(template);
   const isWide = template.aspectRatio === '16:9';
@@ -303,8 +334,10 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
       au,
       true,
       {
-        dragMode: dragModeRef.current,
-        activeTarget: dragModeRef.current ? activeDragTargetRef.current : null,
+        dragMode: dragModeRef.current || Boolean(selectedDragTarget),
+        activeTarget:
+          activeDragTargetRef.current ??
+          selectedDragTarget,
         demoPresenterPose: demoPoseRef.current,
         demoPresenterAnimClock: demoAnimClockRef.current,
         isLivePlayback: isPlayingRef.current,
@@ -547,7 +580,7 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
     if (ctx && mobileStageMode !== 'collapsed') {
       drawPreviewFrame(ctx, timeRef.current, slides, template, timing, audio);
     }
-  }, [slides, template, timing, audio, totalDuration, canvasW, canvasH, dragMode, activeDragTarget, mobileStageMode]);
+  }, [slides, template, timing, audio, totalDuration, canvasW, canvasH, dragMode, activeDragTarget, selectedDragTarget, mobileStageMode]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1014,6 +1047,37 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
                   voiceRate
                 );
               }
+            } else if (ev.type === 'engagementCta') {
+              const engMeta = resolveSlideEngagementCta(s, ev.slideIndex, curSlides.length, curTemplate);
+              const hasEngVoice = Boolean(engMeta.audioClip?.dataUrl) && !aiVoiceOwnsAudioHere;
+              const ctx = soundEngine.getContext();
+              soundEngine.playBuiltInSfx(
+                'bellDing',
+                hasEngVoice ? 0.28 : 0.42,
+                ctx,
+                ctx.destination,
+                ctx.currentTime,
+                false,
+                timingRef.current.suspenseDuration ?? 1.6,
+                Math.min(0.45, maxDurEv ?? 0.45)
+              );
+              if (hasEngVoice && engMeta.audioClip) {
+                const dur = Math.min(
+                  maxDurEv ?? 99,
+                  (engMeta.audioClip.duration || 2.0) / voiceRate
+                );
+                duckIfNeeded(dur);
+                void soundEngine.playClip(
+                  engMeta.audioClip,
+                  1,
+                  undefined,
+                  undefined,
+                  undefined,
+                  'voice',
+                  maxDurEv,
+                  voiceRate
+                );
+              }
             } else if (ev.type === 'endCardEnter') {
               const hasEndVoice = Boolean(curTemplate.endCardAudio?.dataUrl) && !aiVoiceOwnsAudioHere;
               if (curAudio.endCardEnter) {
@@ -1261,6 +1325,7 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
     const priority: DragTargetId[] = ['brand', 'presenter', 'timer', 'badge', 'question', 'options'];
     let matched: DragTargetId | null = null;
     for (const id of priority) {
+      if (isLayerLocked(templateRef.current, dragTargetToLayerId(id))) continue;
       const hb = hitboxesRef.current.find((h) => h.id === id);
       if (!hb) continue;
       const pad = 16;
@@ -1277,6 +1342,7 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
 
     if (!matched) {
       setActiveDragTarget(null);
+      onSelectLayer?.(null);
       return;
     }
 
@@ -1285,6 +1351,7 @@ export const ShortsPreviewStage: React.FC<ShortsPreviewStageProps> = ({
     setIsPlaying(false);
     hasUserScrubbedRef.current = true;
     setActiveDragTarget(matched);
+    onSelectLayer?.(dragTargetToLayerId(matched));
     dragSessionRef.current = {
       target: matched,
       startCanvasX: pt.x,

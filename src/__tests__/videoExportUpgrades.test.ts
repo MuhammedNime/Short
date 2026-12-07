@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encodeAudioBufferToWavBlob } from '../audio/soundEngine';
-import { renderQuizFrame } from '../canvas/quizRenderer';
+import { collectSoundEventsInInterval, renderQuizFrame } from '../canvas/quizRenderer';
 import { renderQuizThumbnailCanvas } from '../canvas/thumbnailRenderer';
 import { normalizeLoadedProject } from '../storage/projectStore';
 import {
+  computeProjectTimeline,
   computeSlideSchedule,
   createDefaultProject,
   getActiveExportSlides,
   getVoiceSpeedRate,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 import { generateYouTubeChaptersFromProject } from '../utils/compilationBuilder';
 import { parseFlexibleBulkImportText } from '../utils/flexibleBulkParser';
@@ -354,5 +356,94 @@ describe('New game modes & End Card QR + Thumbnail Studio rendering smoke tests'
         })
       ).resolves.toBeUndefined();
     }
+  });
+
+  it('schedules, collects sound events, splits subtitles, normalizes, and renders post-answer engagement CTA cleanly', () => {
+    const ctx = stubCanvasEnvironment();
+    const project = createDefaultProject();
+    const base = project.slides[0];
+    project.template = {
+      ...project.template,
+      showIntroHook: false,
+      showEndCard: false,
+      midEngagementEveryN: 2,
+      midEngagementText: 'حط لايك واشترك بالتعليقات! 🔔',
+    };
+    project.slides = [
+      {
+        ...base,
+        id: 'eng-s1',
+        question: 'السؤال الأول؟',
+        engagementCtaText: 'لو عرفت الإجابة حط لايك 👍',
+        engagementCtaDuration: 2.5,
+      },
+      {
+        ...base,
+        id: 'eng-s2',
+        question: 'السؤال الثاني؟',
+      },
+      {
+        ...base,
+        id: 'eng-s3',
+        question: 'السؤال الثالث؟',
+      },
+    ];
+
+    // Explicit per-slide CTA on slide 0, recurring interval=2 triggers on slide 1 (not last slide 2)
+    const r0 = resolveSlideEngagementCta(project.slides[0], 0, 3, project.template);
+    const r1 = resolveSlideEngagementCta(project.slides[1], 1, 3, project.template);
+    const r2 = resolveSlideEngagementCta(project.slides[2], 2, 3, project.template);
+    expect(r0.active).toBe(true);
+    expect(r0.source).toBe('slide');
+    expect(r1.active).toBe(true);
+    expect(r1.source).toBe('template');
+    expect(r2.active).toBe(false);
+
+    const schedules = computeProjectTimeline(
+      project.slides,
+      project.timing,
+      project.audio,
+      project.template
+    );
+    expect(schedules[0].tEngagementStart).toBeDefined();
+    expect(schedules[1].tEngagementStart).toBeDefined();
+    expect(schedules[2].tEngagementStart).toBeUndefined();
+
+    const engAbsTime = schedules[0].startTime + schedules[0].tEngagementStart!;
+    const events = collectSoundEventsInInterval(
+      engAbsTime - 0.1,
+      engAbsTime + 0.1,
+      project.slides,
+      project.timing,
+      project.audio,
+      project.template
+    );
+    expect(events.some((e) => e.type === 'engagementCta' && e.slideIndex === 0)).toBe(true);
+
+    const cues = buildProjectSubtitleCues(
+      project.slides,
+      project.timing,
+      project.audio,
+      project.template
+    );
+    expect(cues.some((c) => c.text.includes('لو عرفت الإجابة حط لايك 👍'))).toBe(true);
+    expect(cues.some((c) => c.text.includes('حط لايك واشترك بالتعليقات! 🔔'))).toBe(true);
+
+    const normalized = normalizeLoadedProject(project);
+    expect(normalized.template.midEngagementEveryN).toBe(2);
+    expect(normalized.slides[0].engagementCtaText).toBe('لو عرفت الإجابة حط لايك 👍');
+    expect(normalized.slides[0].engagementCtaDuration).toBe(2.5);
+
+    expect(() => {
+      renderQuizFrame(
+        ctx,
+        engAbsTime + 0.35,
+        project.slides,
+        project.template,
+        project.timing,
+        project.audio,
+        true
+      );
+    }).not.toThrow();
   });
 });

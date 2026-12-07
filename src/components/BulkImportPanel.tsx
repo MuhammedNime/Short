@@ -10,11 +10,18 @@ import {
   FileUp,
   FolderOpen,
   FolderPlus,
+  ImagePlus,
   Layers,
+  Loader2,
   RotateCcw,
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  generateAiSceneSvg,
+  generateSlidePuzzleIllustration,
+} from '../services/aiClient';
+import { insertMidRollBreakSlides } from '../utils/compilationBuilder';
 import { buildFullStudioBackup, restoreFullStudioBackup } from '../storage/backupVault';
 import {
   BankFolder,
@@ -162,6 +169,21 @@ const SAMPLE_STICKMAN_TEXT = `[مندهش] هل تعلم أن 80% من وقتك 
 [يحتفل] النجاح لا يحتاج معجزة بل استمراراً ذكياً كل يوم!
 ابدأ اليوم وشاركنا هدفك في التعليقات`;
 
+const SAMPLE_RIDDLES_WITH_REVEAL = `اللغز 1: رجل يعيش في الطابق العاشر، يصعد بالمصعد للعاشر فقط عندما تمطر السماء!
+تلميح 1: يتعلق الأمر بطول الرجل وأزرار المصعد
+تلميح 2: في الأيام العادية ينزل في السابع ويكمل على الدرج
+الحل: لأنه قصير القامة ولا يصل للزر 10 إلا باستخدام مظلته
+كشف اللغز: في الأيام الممطرة يحمل مظلة طويلة تمكنه من ضغط الزر رقم 10 بسهولة.
+
+اللغز 2: جريمة في القصر: وُجد شخص في وسط غرفة دافئة وعلى أرضيتها بركة ماء وحبل بالسقف دون أي كرسي!
+تلميح: الغرفة فارغة تماماً ودافئة جداً
+الحل: وقف على قالب جليد كبير ثم ذاب!
+كشف اللغز: صعد فوق قالب جليد سميك وعندما ذاب بفعل الدفء تحول إلى بركة ماء على الأرض.
+
+اللغز 3: مدن بلا بيوت، وأنهار بلا ماء، وطرق بلا سيارات.. ما هي؟
+الحل: الخريطة
+كشف اللغز: الخريطة تجمع أسماء القارات والمدن والأنهار مرسومةً على الورق أو الشاشة!`;
+
 function buildIndentedFolders(folders: BankFolder[]): Array<{ id: string; label: string; category?: QuizCategory }> {
   const byParent = new Map<string | null, BankFolder[]>();
   for (const f of folders) {
@@ -223,6 +245,10 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
     isReminderMode ? 'islamic' : 'general'
   );
   const [allowDuplicates, setAllowDuplicates] = useState(false);
+  const [autoIllustrateOnImport, setAutoIllustrateOnImport] = useState(false);
+  const [illustrateStyle, setIllustrateStyle] = useState<'puzzle' | 'documentary' | 'spotDiff'>('puzzle');
+  const [autoMidRollOnImport, setAutoMidRollOnImport] = useState(false);
+  const [isBatchIllustrating, setIsBatchIllustrating] = useState(false);
 
   // Folders state + inline folder creator
   const [folders, setFolders] = useState<BankFolder[]>([]);
@@ -422,6 +448,87 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
     return { addedCount: res.addedItems.length, skippedDuplicates: res.skippedDuplicates, fPath };
   };
 
+  const enrichSlidesWithAiIllustrations = async (
+    inputSlides: QuestionSlide[],
+    style: 'puzzle' | 'documentary' | 'spotDiff'
+  ): Promise<{ slides: QuestionSlide[]; generatedCount: number }> => {
+    const out: QuestionSlide[] = [];
+    let generatedCount = 0;
+    const targets = inputSlides.filter((s) => !s.imageDataUrl && !s.disabled);
+    let done = 0;
+
+    for (const s of inputSlides) {
+      if (s.imageDataUrl || s.disabled || (s.badgeText || '').includes('استراحة')) {
+        out.push(s);
+        continue;
+      }
+      done += 1;
+      setFeedback(`🎨 جارٍ رسم صورة توضيحية ذكية (${done} من ${targets.length})...`);
+      const ansHint = s.options?.[s.correctIndex] || s.explanationText || '';
+      try {
+        if (style === 'puzzle') {
+          const res = await generateSlidePuzzleIllustration(
+            s.question,
+            s.category || importCategory || 'general',
+            ansHint
+          );
+          generatedCount += 1;
+          out.push({
+            ...s,
+            imageDataUrl: res.dataUrl,
+            imageName: res.imageName || 'puzzle-illustration.png',
+            imagePlacement: s.imagePlacement || 'aboveBox',
+          });
+        } else {
+          const res = await generateAiSceneSvg(
+            s.question,
+            style === 'spotDiff' ? 'spotDiff' : 'documentary',
+            s.category || importCategory || 'general',
+            ansHint
+          );
+          generatedCount += 1;
+          out.push({
+            ...s,
+            imageDataUrl: res.dataUrl,
+            imageName: res.imageName || (style === 'spotDiff' ? 'spot-diff.png' : 'documentary-scene.png'),
+            imagePlacement: s.imagePlacement || 'aboveBox',
+            spotDiffTarget:
+              s.spotDiffTarget ??
+              (style === 'spotDiff'
+                ? { xPct: 66, yPct: 48, radiusPct: 14, label: ansHint || '' }
+                : undefined),
+          });
+        }
+      } catch {
+        out.push(s);
+      }
+    }
+
+    return { slides: out, generatedCount };
+  };
+
+  const handleBatchIllustrateProject = async () => {
+    if (project.slides.length === 0 || isBatchIllustrating) return;
+    setErrorFeedback(null);
+    setIsBatchIllustrating(true);
+    try {
+      const { slides: enriched, generatedCount } = await enrichSlidesWithAiIllustrations(
+        project.slides,
+        illustrateStyle
+      );
+      if (generatedCount > 0) {
+        onReplaceSlides(enriched);
+        setFeedback(`تم توليد ${generatedCount} صورة توضيحية ذكية لشرائح المشروع الحالي ✓`);
+      } else {
+        setFeedback('جميع الشرائح النشطة تحتوي بالفعل على صور توضيحية.');
+      }
+    } catch {
+      setErrorFeedback('تعذر توليد بعض الصور التوضيحية تلقائياً.');
+    } finally {
+      setIsBatchIllustrating(false);
+    }
+  };
+
   const finalizeImport = async (slidesToUse: QuestionSlide[], mode: 'replace' | 'append') => {
     if (slidesToUse.length === 0) {
       setFeedback(null);
@@ -430,20 +537,39 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
       return;
     }
 
+    let finalSlides = slidesToUse;
+    if (autoIllustrateOnImport) {
+      setIsBatchIllustrating(true);
+      try {
+        const res = await enrichSlidesWithAiIllustrations(finalSlides, illustrateStyle);
+        finalSlides = res.slides;
+      } finally {
+        setIsBatchIllustrating(false);
+      }
+    }
+
+    if (autoMidRollOnImport && finalSlides.length >= 8) {
+      finalSlides = insertMidRollBreakSlides(
+        finalSlides,
+        5,
+        'استعد للمرحلة التالية ⚡ هل ما زلت بلا أخطاء؟'
+      );
+    }
+
     const sendToProject = destination === 'project' || destination === 'both';
     const sendToFolder = destination === 'folder' || destination === 'both';
 
     if (sendToProject) {
       if (mode === 'replace') {
-        onReplaceSlides(slidesToUse);
+        onReplaceSlides(finalSlides);
       } else {
-        onAppendSlides(slidesToUse);
+        onAppendSlides(finalSlides);
       }
     }
 
     let folderSummary = '';
     if (sendToFolder) {
-      const folderRes = await saveSlidesToTargetFolder(slidesToUse);
+      const folderRes = await saveSlidesToTargetFolder(finalSlides);
       folderSummary = `وحُفظ ${folderRes.addedCount} عنصر في ${
         folderRes.fPath ? `مجلد «${folderRes.fPath}»` : 'الذاكرة'
       }${folderRes.skippedDuplicates > 0 ? ` (تجاوز ${folderRes.skippedDuplicates} مكرر)` : ''}`;
@@ -451,15 +577,15 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
 
     if (sendToProject && sendToFolder) {
       setFeedback(
-        `تمت ${mode === 'replace' ? 'استبدال' : 'إضافة'} ${slidesToUse.length} عنصر للمشروع ${folderSummary}.`
+        `تمت ${mode === 'replace' ? 'استبدال' : 'إضافة'} ${finalSlides.length} عنصر للمشروع ${folderSummary}.`
       );
     } else if (sendToFolder) {
       setFeedback(`تم الحفظ بنجاح: أُرسل ${folderSummary.replace(/^وحُفظ\s*/, '')}.`);
     } else {
       setFeedback(
         mode === 'replace'
-          ? `تم استبدال القائمة بـ ${slidesToUse.length} عنصر.`
-          : `تمت إضافة ${slidesToUse.length} عنصر إلى المشروع الحالي.`
+          ? `تم استبدال القائمة بـ ${finalSlides.length} عنصر.`
+          : `تمت إضافة ${finalSlides.length} عنصر إلى المشروع الحالي.`
       );
     }
 
@@ -773,7 +899,17 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
                 ? `استيراد مشاهد (${workspaceMeta?.shortLabel || 'القصة'}) دفعة واحدة`
                 : `استيراد مرن لأي محتوى (${workspaceMeta?.shortLabel || 'الاستوديو'})`}
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {!isReminderMode && !isStoryMode && (
+              <button
+                type="button"
+                onClick={() => setRawText(SAMPLE_RIDDLES_WITH_REVEAL)}
+                className="flex items-center gap-1 text-xs text-[#22c55e] hover:underline font-bold cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>ألغاز + كشف اللغز 🧩</span>
+              </button>
+            )}
             {!isReminderMode && !isStoryMode && resolvedWorkspace === 'quiz4' && (
               <button
                 type="button"
@@ -969,6 +1105,11 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
                             {validOpts.slice(0, 4).join(' · ')}
                           </span>
                         )}
+                        {sl.explanationText && (
+                          <span className="text-[10px] text-[#00B050] dark:text-[#6ee7b7] truncate">
+                            💡 كشف اللغز: {sl.explanationText}
+                          </span>
+                        )}
                       </div>
                       <button
                         type="button"
@@ -984,6 +1125,64 @@ export const BulkImportPanel: React.FC<BulkImportPanelProps> = ({
                   );
                 })}
               </div>
+            )}
+          </div>
+        )}
+
+        {/* AI Illustrative Enrichment & Marathon Options for Transferred Riddles */}
+        {!isReminderMode && (
+          <div className="p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-[11px] font-bold text-[var(--ptxt)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoIllustrateOnImport}
+                  onChange={(e) => setAutoIllustrateOnImport(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[#00B050]"
+                />
+                <span>🎨 توليد صور توضيحية ذكية لكل لغز عند النقل</span>
+              </label>
+              <select
+                value={illustrateStyle}
+                onChange={(e) =>
+                  setIllustrateStyle(e.target.value as 'puzzle' | 'documentary' | 'spotDiff')
+                }
+                className="px-2 py-1 rounded-lg bg-[var(--panel)] border border-[var(--pline)] text-[10px] font-bold text-[var(--ptxt)]"
+              >
+                <option value="puzzle">رسم توضيحي للغز 🧩</option>
+                <option value="documentary">مشهد وثائقي سينمائي 🎬</option>
+                <option value="spotDiff">صورة اختلاف بصري 🔍</option>
+              </select>
+            </div>
+
+            <label className="flex items-center gap-2 text-[11px] text-[var(--pmuted)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoMidRollOnImport}
+                onChange={(e) => setAutoMidRollOnImport(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[#00B050]"
+              />
+              <span>☕ إضافة فواصل استراحة تلقائية كل 5 ألغاز (للقوائم 8+)</span>
+            </label>
+
+            {project.slides.length > 0 && (
+              <button
+                type="button"
+                disabled={isBatchIllustrating}
+                onClick={() => void handleBatchIllustrateProject()}
+                className="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--panel)] hover:border-[#00B050] disabled:opacity-50 border border-[var(--pline)] text-[11px] font-bold text-[var(--ptxt)] transition-colors cursor-pointer"
+              >
+                {isBatchIllustrating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00B050]" />
+                ) : (
+                  <ImagePlus className="w-3.5 h-3.5 text-[#00B050]" />
+                )}
+                <span>
+                  {isBatchIllustrating
+                    ? 'جارٍ رسم الصور التوضيحية...'
+                    : `🎨 رسم صور توضيحية ذكية لشرائح المشروع الحالي (${project.slides.length})`}
+                </span>
+              </button>
             )}
           </div>
         )}

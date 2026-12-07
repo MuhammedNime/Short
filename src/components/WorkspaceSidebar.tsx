@@ -256,7 +256,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           type="button"
           onClick={onCloseMobile}
           aria-label="إغلاق القائمة"
-          className="lg:hidden p-1.5 rounded-lg border border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)] cursor-pointer"
+          className="p-1.5 rounded-lg border border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -453,25 +453,16 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
   return (
     <>
-      {/* Desktop persistent RTL sidebar */}
-      <aside
-        aria-label="قائمة أقسام المشاريع"
-        className="hidden lg:flex lg:flex-col w-[256px] shrink-0 border-l border-[var(--pline)] bg-[var(--panel)] min-h-0 overflow-hidden"
-      >
-        {sidebarBody}
-      </aside>
-
-      {/* Mobile slide-over drawer */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[275px] max-w-[85vw] h-full shadow-2xl border-l border-[var(--pline)] bg-[var(--panel)]">
+        <div className="fixed inset-0 z-50 flex">
+          <div className="w-[290px] max-w-[85vw] h-full shadow-2xl border-l border-[var(--pline)] bg-[var(--panel)]">
             {sidebarBody}
           </div>
           <button
             type="button"
             aria-label="إغلاق القائمة"
             onClick={onCloseMobile}
-            className="flex-1 bg-black/60 backdrop-blur-xs"
+            className="flex-1 bg-black/60 backdrop-blur-xs cursor-pointer"
           />
         </div>
       )}

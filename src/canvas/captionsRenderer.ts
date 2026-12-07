@@ -4,10 +4,12 @@ import {
   SlideSchedule,
   TemplateSettings,
   isNarrativeSlideType,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 
 export interface ActiveCaptionState {
   text: string;
+  secondaryText?: string;
   words: string[];
   activeWordIndex: number;
   phase: 'question' | 'option' | 'explanation';
@@ -34,11 +36,38 @@ export function tokenizeCaptionWords(rawText: string): string[] {
 export function computeActiveCaptionState(
   slide: QuestionSlide,
   localTime: number,
-  schedule: SlideSchedule
+  schedule: SlideSchedule,
+  slideIndex = 0,
+  totalSlides = 1,
+  template?: TemplateSettings
 ): ActiveCaptionState | null {
-  const { tQuestionStart, tOptionStarts, tThinkingStart, tRevealStart, endTime, startTime } =
-    schedule;
+  const {
+    tQuestionStart,
+    tOptionStarts,
+    tThinkingStart,
+    tRevealStart,
+    tEngagementStart,
+    endTime,
+    startTime,
+  } = schedule;
   const slideDur = endTime - startTime;
+
+  if (tEngagementStart !== undefined && localTime >= tEngagementStart) {
+    const engMeta = resolveSlideEngagementCta(slide, slideIndex, totalSlides, template);
+    if (engMeta.active) {
+      const words = tokenizeCaptionWords(engMeta.text);
+      if (words.length === 0) return null;
+      const span = Math.max(0.4, slideDur - tEngagementStart - 0.08);
+      const p = Math.max(0, Math.min(0.999, (localTime - tEngagementStart) / span));
+      return {
+        text: words.join(' '),
+        words,
+        activeWordIndex: Math.min(words.length - 1, Math.floor(p * words.length)),
+        phase: 'explanation',
+        alpha: Math.min(1, (localTime - tEngagementStart) / 0.16),
+      };
+    }
+  }
 
   if (isNarrativeSlideType(slide.slideType)) {
     const rawSpoken =
@@ -86,6 +115,7 @@ export function computeActiveCaptionState(
     const p = Math.max(0, Math.min(0.999, (localTime - tQuestionStart) / span));
     return {
       text: words.join(' '),
+      secondaryText: template?.showDualCaptions ? slide.secondaryQuestion?.trim() : undefined,
       words,
       activeWordIndex: Math.min(words.length - 1, Math.floor(p * words.length)),
       phase: 'question',
@@ -146,7 +176,8 @@ export function computeActiveCaptionState(
   }
 
   // Phase 3: Answer & Explanation reveal (or Comment-Bait Cliffhanger)
-  if (localTime >= tRevealStart && localTime <= slideDur) {
+  const revealWindowEnd = tEngagementStart !== undefined ? tEngagementStart : slideDur;
+  if (localTime >= tRevealStart && localTime <= revealWindowEnd) {
     const fullPhrase = slide.commentBaitCliffhanger
       ? '❓ اكتب إجابتك في التعليقات 👇'
       : (() => {
@@ -219,10 +250,11 @@ export function computeActiveCaptionState(
         })();
     const words = tokenizeCaptionWords(fullPhrase);
     if (words.length === 0) return null;
-    const span = Math.max(0.5, slideDur - tRevealStart - 0.15);
+    const span = Math.max(0.5, revealWindowEnd - tRevealStart - 0.15);
     const p = Math.max(0, Math.min(0.999, (localTime - tRevealStart) / span));
     return {
       text: words.join(' '),
+      secondaryText: template?.showDualCaptions ? slide.secondaryExplanation?.trim() : undefined,
       words,
       activeWordIndex: Math.min(words.length - 1, Math.floor(p * words.length)),
       phase: 'explanation',
@@ -432,6 +464,33 @@ export function drawDynamicCaptionsOverlay(
       ctx.restore();
 
       cursor = hasArabicText ? wX - wordGap : wX + item.width + wordGap;
+    }
+  }
+
+  // Optional Simultaneous Dual-Language Translated Subtitle Pill below primary line
+  const secLine = template.showDualCaptions ? (state.secondaryText || '').trim() : '';
+  if (secLine) {
+    const secFontSize = isWide ? 24 : 26;
+    ctx.font = `700 ${secFontSize}px ${fontStack}`;
+    const hasSecArabic = /[\u0600-\u06FF]/.test(secLine);
+    ctx.direction = hasSecArabic ? 'rtl' : 'ltr';
+    const maxSecW = Math.min(maxBoxW, W * 0.86);
+    const measuredSecW = Math.min(maxSecW - 36, ctx.measureText(secLine).width);
+    const secBoxW = Math.max(180, measuredSecW + 34);
+    const secBoxH = secFontSize * 1.55;
+    const secY = containerY + totalH + 8;
+    if (secY + secBoxH < H - 14) {
+      drawRoundedCaptionPill(ctx, (W - secBoxW) / 2, secY, secBoxW, secBoxH, 16);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = '#E2E8F0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(secLine, W / 2, secY + secBoxH / 2 + 1, maxSecW - 24);
     }
   }
 

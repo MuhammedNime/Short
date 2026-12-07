@@ -1601,20 +1601,21 @@ ${diversityDirective}
 - explanationText: تعليق سريع على الرقم القياسي`
                                     : isEscalating3
                       ? `الموضوع أو الفكرة المطلوبة: "${cleanTopic}"
-عدد الأسئلة المطلوبة: ${safeCount} (يجب الالتزام بتسلسل المستويات التصاعدي: سهل -> متوسط -> مستحيل 1%!)
+عدد الأسئلة المطلوبة: ${safeCount} (يجب الالتزام بتسلسل المستويات التصاعدي: سهل 👍 -> متوسط 🔔 -> عبقري 1% 💬!)
 ${mathGuidelines}
 ${diversityDirective}
 
-أنشئ سلسلة أسئلة تصاعدية من ${safeCount} مستويات حقيقية لتحدي الـ 1% بالعربية الفصحى:
-- الشريحة الأولى سهلة جداً يعرفها 90% من الناس.
-- الشرائح الوسطى متوسطة الصعوبة (يعرفها ~40%).
-- الشريحة الأخيرة صعبة جداً وعبقرية لا يعرفها إلا 1% فقط!
+أنشئ سلسلة ألغاز تصاعدية بأسلوب «لغز فقط» من ${safeCount} مستويات حقيقية لتحدي الـ 1% بالعربية الفصحى:
+- الشريحة الأولى سهلة جداً (يعرفها 90% من الناس) وتحث على اللايك 👍.
+- الشرائح الوسطى متوسطة الصعوبة (يعرفها ~40%) وتشوق للاشتراك 🔔.
+- الشريحة الأخيرة عبقرية صعبة لا يعرفها إلا 1% فقط وتشجع على التعليق بالنتيجة 💬.
 أرجع مصفوفة JSON فقط (JSON Array) بحيث يحتوي كل عنصر على:
-- badgeText: "المستوى 1 · سهل 🟢" ثم "المستوى 2 · متوسط 🟠" ثم "المستوى الأخير · 1% فقط 🔴"
-- question: نص السؤال القصير والمشوق
+- badgeText: "🟢 المستوى 1 · سهل (90%)" ثم "🟡 المستوى 2 · متوسط (40%)" ثم "🔴 المستوى 3 · عبقري (1% فقط)"
+- question: نص اللغز القصير والمشوق
 - options: مصفوفة من 4 خيارات قصيرة
 - correctIndex: رقم الإجابة الصحيحة (0..3)
-- explanationText: معلومة ذكية سريعة عن الإجابة`
+- explanationText: معلومة ذكية سريعة عن الإجابة
+- engagementCtaText: جملة تفاعل قصيرة مناسبة للمستوى (لايك في الأول، اشتراك في الوسط، كم من 3 في الأخير)`
                       : isTrueFalse
         ? `الموضوع أو الفكرة المطلوبة: "${cleanTopic}"
 عدد الأسئلة المطلوبة: ${requestCount}
@@ -2304,10 +2305,32 @@ ${diversityDirective}
                         ? ('blitzRush' as const)
                         : ('multiple' as const);
                 const zoomCycle = ['zoomOutReveal', 'blurToClear', 'tileGridReveal'] as const;
+                const rawTarget = (item as { spotDiffTarget?: { xPct?: unknown; yPct?: unknown; radiusPct?: unknown; label?: unknown } }).spotDiffTarget;
+                const parsedSpotTarget =
+                  isSpotDiff &&
+                  rawTarget &&
+                  Number.isFinite(Number(rawTarget.xPct)) &&
+                  Number.isFinite(Number(rawTarget.yPct))
+                    ? {
+                        xPct: Math.max(8, Math.min(92, Number(rawTarget.xPct))),
+                        yPct: Math.max(8, Math.min(92, Number(rawTarget.yPct))),
+                        radiusPct: Math.max(
+                          6,
+                          Math.min(28, Number.isFinite(Number(rawTarget.radiusPct)) ? Number(rawTarget.radiusPct) : 11)
+                        ),
+                        label: typeof rawTarget.label === 'string' ? rawTarget.label.trim().slice(0, 32) : '',
+                      }
+                    : undefined;
+                const rawCta = (item as { engagementCtaText?: unknown }).engagementCtaText;
+                const escCtaText =
+                  isEscalating3 && typeof rawCta === 'string' && rawCta.trim()
+                    ? rawCta.trim()
+                    : undefined;
                 return {
                   id: `ai-slide-${Date.now()}-${idx}`,
                   slideType: resolvedSlideType,
                   ...(escDiff ? { difficulty: escDiff } : {}),
+                  ...(escCtaText ? { engagementCtaText: escCtaText, engagementCtaDuration: 2.0 } : {}),
                   category: safeCategory,
                   badgeText: (item.badgeText ?? `السؤال ${idx + 1}`).trim(),
                   question: item.question!.trim(),
@@ -2326,6 +2349,7 @@ ${diversityDirective}
                           imageChallengeMode: 'normal' as const,
                           imagePlacement: 'aboveBox' as const,
                           imageFit: 'contain' as const,
+                          ...(parsedSpotTarget ? { spotDiffTarget: parsedSpotTarget } : {}),
                         }
                       : {}),
                 };
@@ -2341,6 +2365,480 @@ ${diversityDirective}
         });
 
       res.json({ slides: normalized, provider: usedProvider, model: usedModel });
+    } catch (err) {
+      const formatted = formatGeminiError(err, 'text');
+      res.status(formatted.status).json({
+        error: formatted.message,
+        quotaExhausted: formatted.quotaExhausted,
+      });
+    }
+  });
+
+  // AI Studio Director: interpret free-form brief + optional raw attached text/questions into a full mixed-format video blueprint
+  app.post('/api/ai/compose-studio-brief', async (req, res) => {
+    try {
+      const {
+        brief,
+        attachedText,
+        aspectRatioPref = 'auto',
+        imagePref = 'auto',
+        revealImagePref = 'auto',
+        voicePref = 'auto',
+        avoidQuestions = [],
+      } = req.body as {
+        brief?: string;
+        attachedText?: string;
+        aspectRatioPref?: 'auto' | '9:16' | '16:9' | '1:1';
+        imagePref?: 'auto' | 'always' | 'none';
+        revealImagePref?: 'auto' | 'always' | 'none';
+        voicePref?: 'auto' | 'always' | 'none';
+        avoidQuestions?: string[];
+      };
+
+      const cleanBrief = String(brief || '').trim();
+      const cleanAttached = String(attachedText || '').trim().slice(0, 18000);
+      if (!cleanBrief && !cleanAttached) {
+        res.status(400).json({ error: 'يرجى كتابة طلبك للمخرج الذكي أو إرفاق نص/أسئلة للتحويل.' });
+        return;
+      }
+
+      const VALID_PRESETS = new Set([
+        'marathonGrandArena',
+        'neonCyber',
+        'goldenQuizShow',
+        'luxuryGold',
+        'natureEmerald',
+        'emerald',
+        'islamicAndalusian',
+        'documentaryNoir',
+        'podcastStudio',
+        'atlasGeography',
+        'futureObservatory',
+        'mysteryVault',
+        'ancientHistory',
+        'cosmicSpace',
+        'modernStudio',
+        'channelMath',
+        'ramadanLantern',
+        'crimsonArena',
+        'quizProSignature',
+        'darkCinematic',
+      ]);
+
+      const VALID_TYPES = new Set([
+        'multiple',
+        'multiple3',
+        'trueFalse',
+        'clues',
+        'versus',
+        'oddOneOut',
+        'emojiPuzzle',
+        'elimination',
+        'higherLower',
+        'tierList',
+        'fakeText',
+        'stroopTest',
+        'memoryFlash',
+        'wouldYouRather',
+        'bracket',
+        'wordCipher',
+        'opticalIllusion',
+        'barRace',
+        'storyScene',
+        'topList',
+        'quoteCard',
+        'dialogue',
+        'reminderKaraoke',
+        'stickmanScene',
+        'blitzRush',
+        'silhouetteGuess',
+        'connectionLink',
+        'teamBattle',
+      ]);
+
+      const VALID_CATEGORIES = new Set([
+        'general',
+        'discussion',
+        'sports',
+        'geography',
+        'science',
+        'history',
+        'islamic',
+        'technology',
+        'literature',
+        'math',
+      ]);
+
+      const VALID_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+
+      const avoidNormalized = new Set(
+        (Array.isArray(avoidQuestions) ? avoidQuestions : [])
+          .slice(-40)
+          .map((q) => normalizeQuestionForDedup(String(q || '')))
+          .filter(Boolean)
+      );
+
+      const directorSystemInstruction = `أنت "المخرج الذكي الشامل" في استوديو إنتاج فيديوهات مسابقات وألغاز عربية احترافية (YouTube Shorts 9:16 و YouTube Long-Form 16:9 و 1:1).
+مهمتك قراءة طلب المستخدم بدقة (حتى لو طلب خلطة مكونة من عدة أنواع: مثلاً لغز تحقيق + أوجد المختلف + كلمة مخفية + سؤال 4 خيارات + مشهد قصصي + كشف اللغز وصور توضيحية)، وإذا أرفق المستخدم أسئلة أو نصاً تقوم باستخراجها وإعادة صياغتها وتنسيقها وتكميل الناقص (مثل كشف اللغز والتلميحات وتصنيف كل فقرة للأنسب) ضمن خطة إخراجية واحدة جاهزة للتنفيذ الفوري.
+
+قواعد تنسيق الشرائح الدقيقة (مهم جداً للالتزام ببنية كل نوع):
+1) "clues" (لغز / تحقيق / 3 تلميحات):
+   options = [تلميح 1, تلميح 2, تلميح 3, الحل الصحيح القصير], correctIndex = 3, explanationText = "كشف اللغز: شرح واضح وممتع لسبب الحل", visualPromptHint = وصف لغز بصري للمشهد, revealVisualHint = وصف مشهد كشف اللغز والدليل القاطع.
+2) "multiple" (4 خيارات):
+   options = [خيار 0, خيار 1, خيار 2, خيار 3], correctIndex = 0..3, explanationText = توضيح كشف الجواب.
+3) "multiple3" (3 خيارات):
+   options = [خيار 0, خيار 1, خيار 2, ""], correctIndex = 0..2.
+4) "trueFalse" (صح أم خطأ):
+   options = ["صحيح", "خطأ", "", ""], correctIndex = 0 (صحيح) أو 1 (خطأ).
+5) "oddOneOut" (أوجد المختلف):
+   options = [الرمز المتكرر مثل "🍎", الرمز المختلف الدقيق مثل "🍅", تلميح قصير, ""], correctIndex = 1.
+6) "wordCipher" (كلمة مخفية / شبكة بصرية):
+   options = [الكلمة السرية مثل "القدس", تلميح ذكي, "5 حروف", ""], correctIndex = 0, cipherVisualMode = "opticalGrid".
+7) "memoryFlash" (اختبار الذاكرة الخاطفة):
+   options = ["⚡ 🔥 💎 🦁 👑 🚀 🎯 🌙 🧩", "💎", "3", ""], correctIndex = 0.
+8) "emojiPuzzle" (لغز الإيموجي):
+   options = ["🔴 🏜️ 🚀", تلميح بسيط, "المريخ", ""], correctIndex = 2.
+9) "connectionLink" (الرابط السري):
+   options = [كلمة 1, كلمة 2, كلمة 3, الرابط المشترك], correctIndex = 3.
+10) "versus" أو "wouldYouRather":
+   options = [الطرف الأول, الطرف الثاني, سؤال المقارنة أو نسبة مثل "68", ""], correctIndex = 0 أو 1.
+11) "storyScene" / "quoteCard" / "dialogue" / "stickmanScene":
+   استخدمها عند طلب قصة أو حوار أو مشهد تمهيدي أو فاصل أو حكمة؛ options تحتوي على أسطر قصيرة مساندة (حتى 4 أسطر)، explanationText تلخيص الفكرة.
+
+قواعد التصميم والإخراج:
+- aspectRatio: اختر "16:9" إذا طلب فيديو طويل/ماراثون/أفقي أو كان عدد الفقرات >= 8، و"9:16" للشورتس/التيك توك/الريلز السريعة، إلا إذا فضّل المستخدم نسبة محددة: (${aspectRatioPref}).
+- presetId: اختر من القائمة فقط: marathonGrandArena, neonCyber, goldenQuizShow, luxuryGold, natureEmerald, emerald, islamicAndalusian, documentaryNoir, podcastStudio, atlasGeography, futureObservatory, mysteryVault, ancientHistory, cosmicSpace, modernStudio, channelMath, ramadanLantern, crimsonArena, quizProSignature, darkCinematic.
+- wideLayoutMode: إذا 16:9 استخدم "tvSidebar" للعرض التلفزيوني، وإلا "centered".
+- preferredAiVoice: اختر من: Kore, Puck, Charon, Fenrir, Zephyr (Charon/Kore مناسب للوثائقي والماراثون، Puck/Zephyr للشورتس السريع).
+- engagementCtaText: أضف عبارات تفاعل ذكية متباعدة (لايك على فقرة سهلة، اشتراك بالمنتصف، تعليق في الفقرة الأخيرة أو قبل الأخيرة) دون مبالغة.
+- إذا طلب المستخدم صور توضيحية أو ألغاز بصرية/كشف لغز: اجعل shouldGenerateImages=true و/أو shouldGenerateRevealImages=true واكتب visualPromptHint و revealVisualHint عربية دقيقة لكل لغز.
+- إذا أرفق المستخدم أسئلة جاهزة في النص المرفق، التزم باستيرادها كاملة بالترتيب وتنسيقها وتحسين التلميحات وكشف اللغز لكل منها (ما لم يطلب الإضافة عليها).`;
+
+      const directorUserPrompt = `طلب المستخدم للمخرج الذكي:
+"${cleanBrief || 'صمّم وحوّل الأسئلة المرفقة إلى فيديو مسابقات احترافي متكامل مع كشف اللغز والصور والصوت.'}"
+
+${cleanAttached ? `--- النص / الأسئلة / الملف المرفق للاستيراد أو التحويل ---\n${cleanAttached}\n--- نهاية المرفق ---\n` : ''}
+تفضيلات إضافية من الاستوديو:
+- نسبة الأبعاد المطلوبة: ${aspectRatioPref}
+- صور توضيحية للأسئلة/الألغاز: ${imagePref}
+- صور توضيحية لكشف اللغز: ${revealImagePref}
+- التعليق الصوتي بالذكاء: ${voicePref}
+${avoidNormalized.size > 0 ? `- تجنّب تكرار هذه الأسئلة الموجودة بالمشروع: ${Array.from(avoidNormalized).slice(0, 12).join(' | ')}` : ''}
+
+أخرج خطة الإنتاج الكاملة بصيغة JSON مطابقة للمخطط المطلوب بالكامل.`;
+
+      interface RawDirectorPayload {
+        projectTitle?: string;
+        directorSummary?: string;
+        aspectRatio?: string;
+        presetId?: string;
+        wideLayoutMode?: string;
+        preferredAiVoice?: string;
+        timingProfile?: string;
+        introHookText?: string;
+        introBumperSubtitle?: string;
+        endCardText?: string;
+        endCtaStyle?: string;
+        insertMidRollEvery?: number;
+        shouldGenerateImages?: boolean;
+        shouldGenerateRevealImages?: boolean;
+        shouldGenerateVoice?: boolean;
+        slides?: Array<Record<string, unknown>>;
+      }
+
+      const { data: plan, provider: usedProvider, model: usedModel } =
+        await runTextJsonAcrossProviders<RawDirectorPayload>({
+          geminiTask: async (ai, model, abortSignal) => {
+            const response = await ai.models.generateContent({
+              model,
+              contents: directorUserPrompt,
+              config: {
+                abortSignal,
+                ...(model.startsWith('gemini-4-') ? {} : { temperature: 0.9 }),
+                thinkingConfig: {
+                  thinkingLevel:
+                    model === 'gemini-3.1-flash-lite'
+                      ? ThinkingLevel.MINIMAL
+                      : ThinkingLevel.LOW,
+                },
+                systemInstruction: directorSystemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    projectTitle: { type: Type.STRING },
+                    directorSummary: { type: Type.STRING },
+                    aspectRatio: { type: Type.STRING },
+                    presetId: { type: Type.STRING },
+                    wideLayoutMode: { type: Type.STRING },
+                    preferredAiVoice: { type: Type.STRING },
+                    timingProfile: { type: Type.STRING },
+                    introHookText: { type: Type.STRING },
+                    introBumperSubtitle: { type: Type.STRING },
+                    endCardText: { type: Type.STRING },
+                    endCtaStyle: { type: Type.STRING },
+                    insertMidRollEvery: { type: Type.INTEGER },
+                    shouldGenerateImages: { type: Type.BOOLEAN },
+                    shouldGenerateRevealImages: { type: Type.BOOLEAN },
+                    shouldGenerateVoice: { type: Type.BOOLEAN },
+                    slides: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          slideType: { type: Type.STRING },
+                          category: { type: Type.STRING },
+                          difficulty: { type: Type.STRING },
+                          badgeText: { type: Type.STRING },
+                          question: { type: Type.STRING },
+                          options: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                          },
+                          correctIndex: { type: Type.INTEGER },
+                          explanationText: { type: Type.STRING },
+                          cipherVisualMode: { type: Type.STRING },
+                          engagementCtaText: { type: Type.STRING },
+                          commentBaitCliffhanger: { type: Type.BOOLEAN },
+                          visualPromptHint: { type: Type.STRING },
+                          revealVisualHint: { type: Type.STRING },
+                          sceneDurationSec: { type: Type.NUMBER },
+                          speakerNames: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                          },
+                          sceneAction: { type: Type.STRING },
+                          reminderMood: { type: Type.STRING },
+                        },
+                        required: [
+                          'slideType',
+                          'badgeText',
+                          'question',
+                          'options',
+                          'correctIndex',
+                          'explanationText',
+                        ],
+                      },
+                    },
+                  },
+                  required: [
+                    'projectTitle',
+                    'directorSummary',
+                    'aspectRatio',
+                    'presetId',
+                    'introHookText',
+                    'endCardText',
+                    'slides',
+                  ],
+                },
+              },
+            });
+            return response.text ?? '{}';
+          },
+          externalSystemInstruction: directorSystemInstruction,
+          externalUserPrompt: `${directorUserPrompt}\n\nأعد JSON Object يحتوي على المفاتيح: projectTitle, directorSummary, aspectRatio, presetId, wideLayoutMode, preferredAiVoice, timingProfile, introHookText, introBumperSubtitle, endCardText, endCtaStyle, insertMidRollEvery, shouldGenerateImages, shouldGenerateRevealImages, shouldGenerateVoice, slides (مصفوفة كل عنصر بها slideType, category, difficulty, badgeText, question, options, correctIndex, explanationText, cipherVisualMode, engagementCtaText, visualPromptHint, revealVisualHint).`,
+          parseAndValidate: (payload) => {
+            const rawObj = (
+              payload && typeof payload === 'object' && !Array.isArray(payload)
+                ? payload
+                : Array.isArray(payload)
+                  ? { slides: payload }
+                  : {}
+            ) as RawDirectorPayload;
+
+            const rawSlides = Array.isArray(rawObj.slides) ? rawObj.slides : [];
+            const normalizedSlides = rawSlides
+              .map((raw, idx) => {
+                if (!raw || typeof raw !== 'object') return null;
+                const q = String(raw.question || '').trim();
+                if (!q) return null;
+                const st = VALID_TYPES.has(String(raw.slideType || ''))
+                  ? String(raw.slideType)
+                  : 'multiple';
+                const cat = VALID_CATEGORIES.has(String(raw.category || ''))
+                  ? String(raw.category)
+                  : 'general';
+                const diff =
+                  raw.difficulty === 'easy' || raw.difficulty === 'hard' ? raw.difficulty : 'medium';
+                const arr = Array.isArray(raw.options)
+                  ? raw.options.map((x) => String(x || '').trim())
+                  : [];
+                const opts: [string, string, string, string] = [
+                  arr[0] || '',
+                  arr[1] || '',
+                  arr[2] || '',
+                  arr[3] || '',
+                ];
+                let cIdx = Math.max(0, Math.min(3, Math.round(Number(raw.correctIndex) || 0)));
+                if (st === 'clues') {
+                  if (!opts[3]) opts[3] = String(raw.explanationText || 'الحل').trim();
+                  cIdx = 3;
+                } else if (st === 'trueFalse') {
+                  opts[0] = opts[0] || 'صحيح';
+                  opts[1] = opts[1] || 'خطأ';
+                  opts[2] = '';
+                  opts[3] = '';
+                  cIdx = cIdx === 1 ? 1 : 0;
+                } else if (st === 'multiple3') {
+                  opts[0] = opts[0] || 'خيار 1';
+                  opts[1] = opts[1] || 'خيار 2';
+                  opts[2] = opts[2] || 'خيار 3';
+                  opts[3] = '';
+                  cIdx = Math.min(2, cIdx);
+                } else if (st === 'oddOneOut') {
+                  cIdx = 1;
+                } else if (st === 'wordCipher') {
+                  cIdx = 0;
+                } else if (st === 'emojiPuzzle') {
+                  cIdx = 2;
+                } else if (st === 'connectionLink') {
+                  cIdx = 3;
+                }
+
+                return {
+                  slideType: st,
+                  category: cat,
+                  difficulty: diff,
+                  badgeText: String(raw.badgeText || `فقرة ${idx + 1}`).trim(),
+                  question: q,
+                  options: opts,
+                  correctIndex: cIdx as 0 | 1 | 2 | 3,
+                  explanationText: String(raw.explanationText || '').trim(),
+                  ...(st === 'wordCipher'
+                    ? { cipherVisualMode: raw.cipherVisualMode === 'tiles' ? 'tiles' : 'opticalGrid' }
+                    : {}),
+                  ...(raw.engagementCtaText
+                    ? { engagementCtaText: String(raw.engagementCtaText).trim() }
+                    : {}),
+                  ...(raw.commentBaitCliffhanger === true ? { commentBaitCliffhanger: true } : {}),
+                  ...(raw.visualPromptHint
+                    ? { visualPromptHint: String(raw.visualPromptHint).trim() }
+                    : {}),
+                  ...(raw.revealVisualHint
+                    ? { revealVisualHint: String(raw.revealVisualHint).trim() }
+                    : {}),
+                  ...(typeof raw.sceneDurationSec === 'number' &&
+                  Number.isFinite(raw.sceneDurationSec)
+                    ? { sceneDurationSec: raw.sceneDurationSec }
+                    : {}),
+                  ...(Array.isArray(raw.speakerNames) && raw.speakerNames.length >= 2
+                    ? {
+                        speakerNames: [
+                          String(raw.speakerNames[0] || 'المقدم').trim(),
+                          String(raw.speakerNames[1] || 'المحلل').trim(),
+                        ],
+                      }
+                    : {}),
+                  ...(raw.sceneAction ? { sceneAction: String(raw.sceneAction).trim() } : {}),
+                  ...(raw.reminderMood ? { reminderMood: String(raw.reminderMood).trim() } : {}),
+                };
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+              .slice(0, 60);
+
+            if (normalizedSlides.length === 0) {
+              throw new Error('لم يتمكن المخرج الذكي من بناء شرائح صالحة، حاول توضيح طلبك أكثر.');
+            }
+
+            const finalRatio =
+              aspectRatioPref !== 'auto'
+                ? aspectRatioPref
+                : rawObj.aspectRatio === '16:9' || rawObj.aspectRatio === '1:1' || rawObj.aspectRatio === '9:16'
+                  ? rawObj.aspectRatio
+                  : normalizedSlides.length >= 8
+                    ? '16:9'
+                    : '9:16';
+
+            const finalPreset = VALID_PRESETS.has(String(rawObj.presetId || ''))
+              ? String(rawObj.presetId)
+              : finalRatio === '16:9'
+                ? 'marathonGrandArena'
+                : 'neonCyber';
+
+            const finalVoice = VALID_VOICES.has(String(rawObj.preferredAiVoice || ''))
+              ? String(rawObj.preferredAiVoice)
+              : finalRatio === '16:9'
+                ? 'Charon'
+                : 'Puck';
+
+            const wantsImages =
+              imagePref === 'always'
+                ? true
+                : imagePref === 'none'
+                  ? false
+                  : Boolean(rawObj.shouldGenerateImages);
+
+            const wantsReveal =
+              revealImagePref === 'always'
+                ? true
+                : revealImagePref === 'none'
+                  ? false
+                  : Boolean(rawObj.shouldGenerateRevealImages);
+
+            const wantsVoice =
+              voicePref === 'always'
+                ? true
+                : voicePref === 'none'
+                  ? false
+                  : rawObj.shouldGenerateVoice !== false;
+
+            return {
+              projectTitle:
+                String(rawObj.projectTitle || '').trim() ||
+                cleanBrief.slice(0, 48) ||
+                `إنتاج المخرج الذكي (${normalizedSlides.length} فقرات)`,
+              directorSummary:
+                String(rawObj.directorSummary || '').trim() ||
+                `تم تصميم ${normalizedSlides.length} فقرات متنوعة جاهزة للنشر.`,
+              aspectRatio: finalRatio,
+              presetId: finalPreset,
+              wideLayoutMode:
+                finalRatio === '16:9'
+                  ? rawObj.wideLayoutMode === 'centered'
+                    ? 'centered'
+                    : 'tvSidebar'
+                  : 'centered',
+              preferredAiVoice: finalVoice,
+              timingProfile:
+                rawObj.timingProfile === 'fastShorts' ||
+                rawObj.timingProfile === 'balanced' ||
+                rawObj.timingProfile === 'marathonLong'
+                  ? rawObj.timingProfile
+                  : finalRatio === '9:16' && normalizedSlides.length <= 5
+                    ? 'fastShorts'
+                    : normalizedSlides.length >= 10
+                      ? 'marathonLong'
+                      : 'balanced',
+              introHookText:
+                String(rawObj.introHookText || '').trim() ||
+                'هل تنجح في حل جميع الفقرات حتى النهاية؟ 🔥',
+              introBumperSubtitle: String(rawObj.introBumperSubtitle || '').trim() || undefined,
+              endCardText:
+                String(rawObj.endCardText || '').trim() ||
+                `كم نقطة حققت من ${normalizedSlides.length}؟ اكتب نتيجتك بالتعليقات 🏆`,
+              endCtaStyle:
+                rawObj.endCtaStyle === 'youtubeBar' ||
+                rawObj.endCtaStyle === 'likeAndSubscribe' ||
+                rawObj.endCtaStyle === 'commentChallenge' ||
+                rawObj.endCtaStyle === 'seamlessLoop'
+                  ? rawObj.endCtaStyle
+                  : 'commentChallenge',
+              insertMidRollEvery:
+                typeof rawObj.insertMidRollEvery === 'number' &&
+                Number.isFinite(rawObj.insertMidRollEvery)
+                  ? Math.max(0, Math.min(12, Math.round(rawObj.insertMidRollEvery)))
+                  : normalizedSlides.length >= 10
+                    ? 5
+                    : 0,
+              shouldGenerateImages: wantsImages,
+              shouldGenerateRevealImages: wantsReveal,
+              shouldGenerateVoice: wantsVoice,
+              slides: normalizedSlides,
+            };
+          },
+        });
+
+      res.json({ plan, provider: usedProvider, model: usedModel });
     } catch (err) {
       const formatted = formatGeminiError(err, 'text');
       res.status(formatted.status).json({

@@ -9,6 +9,7 @@ import {
   Scissors,
   Sparkles,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ProjectSummary,
@@ -22,6 +23,7 @@ import {
   CompilationBuildResult,
   buildCompilationProject,
   formatYouTubeTimestamp,
+  sliceLongformIntoShorts,
   splitProjectIntoSeriesParts,
 } from '../utils/compilationBuilder';
 
@@ -40,7 +42,7 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
   onBeforeSwitchProject,
   onSelectProject,
 }) => {
-  const [activeTab, setActiveTab] = useState<'compile' | 'split'>('compile');
+  const [activeTab, setActiveTab] = useState<'compile' | 'split' | 'shortsSlice'>('compile');
   const [summaries, setSummaries] = useState<ProjectSummary[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([currentProject.id]);
   const [title, setTitle] = useState('ماراثون تحدي العباقرة الشامل');
@@ -58,12 +60,19 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
   const [cliffhangerLastQuestion, setCliffhangerLastQuestion] = useState(true);
   const [generatedParts, setGeneratedParts] = useState<QuizProject[]>([]);
 
+  // Auto-Shorts Slicer state (Longform 16:9 -> 9:16 Shorts)
+  const [slidesPerShort, setSlidesPerShort] = useState<number>(3);
+  const [sliceCliffhanger, setSliceCliffhanger] = useState<boolean>(true);
+  const [sliceCtas, setSliceCtas] = useState<boolean>(true);
+  const [generatedShorts, setGeneratedShorts] = useState<QuizProject[]>([]);
+
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
     setErrorMsg('');
     setCompileResult(null);
     setGeneratedParts([]);
+    setGeneratedShorts([]);
     setCopiedChapters(false);
     setPartsCount((prev) => Math.max(2, Math.min(maxParts, prev)));
 
@@ -175,6 +184,34 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
     }
   };
 
+  const handleSliceIntoShorts = async () => {
+    if (currentProject.slides.length < 1) {
+      setErrorMsg('لا توجد شرائح صالحة لاستخراج مقاطع شورتس منها.');
+      return;
+    }
+    setIsBuilding(true);
+    setErrorMsg('');
+    try {
+      if (onBeforeSwitchProject) {
+        await onBeforeSwitchProject();
+      }
+      const shorts = sliceLongformIntoShorts(currentProject, {
+        slidesPerShort,
+        cliffhangerLastQuestion: sliceCliffhanger,
+        injectEscalationCtas: sliceCtas,
+      });
+      if (shorts.length === 0) {
+        throw new Error('لم يتم العثور على أسئلة/ألغاز صالحة غير بطاقات الفواصل.');
+      }
+      await saveProjectsToLibraryBatch(shorts);
+      setGeneratedShorts(shorts);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذّر تقطيع المشروع لمقاطع شورتس.');
+    } finally {
+      setIsBuilding(false);
+    }
+  };
+
   const selectedSummaries = selectedIds
     .map((id) => summaries.find((s) => s.id === id))
     .filter((s): s is ProjectSummary => Boolean(s));
@@ -207,21 +244,21 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
         </div>
 
         {/* Mode Switcher Tabs */}
-        <div className="grid grid-cols-2 gap-2 px-5 pt-4">
+        <div className="grid grid-cols-3 gap-2 px-5 pt-4">
           <button
             type="button"
             onClick={() => {
               setActiveTab('compile');
               setErrorMsg('');
             }}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-extrabold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-1.5 py-2.5 px-2.5 rounded-xl border text-[11px] sm:text-xs font-extrabold transition-colors cursor-pointer ${
               activeTab === 'compile'
                 ? 'bg-[#00B050]/18 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7]'
                 : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
             }`}
           >
-            <Layers className="w-4 h-4 shrink-0" />
-            <span>تجميع فيديو طويل (16:9 + فصول)</span>
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>تجميع طويل (16:9)</span>
           </button>
           <button
             type="button"
@@ -229,14 +266,29 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
               setActiveTab('split');
               setErrorMsg('');
             }}
-            className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-extrabold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-1.5 py-2.5 px-2.5 rounded-xl border text-[11px] sm:text-xs font-extrabold transition-colors cursor-pointer ${
               activeTab === 'split'
                 ? 'bg-[#00B050]/18 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7]'
                 : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
             }`}
           >
-            <Scissors className="w-4 h-4 shrink-0" />
-            <span>تقسيم لسلسلة (Part 1 → Part N)</span>
+            <Scissors className="w-3.5 h-3.5 shrink-0" />
+            <span>سلسلة أجزاء</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('shortsSlice');
+              setErrorMsg('');
+            }}
+            className={`flex items-center justify-center gap-1.5 py-2.5 px-2.5 rounded-xl border text-[11px] sm:text-xs font-extrabold transition-colors cursor-pointer ${
+              activeTab === 'shortsSlice'
+                ? 'bg-[var(--gold)]/18 border-[var(--gold)] text-[var(--gold)]'
+                : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 shrink-0" />
+            <span>تقطيع لشورتس 9:16 ⚡</span>
           </button>
         </div>
 
@@ -442,7 +494,7 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
                 </div>
               )}
             </>
-          ) : (
+          ) : activeTab === 'split' ? (
             <>
               <div className="p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)] flex flex-col gap-1">
                 <div className="text-xs font-bold">
@@ -528,6 +580,117 @@ export const CompilationBuilderModal: React.FC<CompilationBuilderModalProps> = (
                           type="button"
                           onClick={() => {
                             onSelectProject(part);
+                            onClose();
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#00B050] text-white text-[11px] font-bold cursor-pointer shrink-0"
+                        >
+                          فتح الآن
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--gold)]/35 flex flex-col gap-1">
+                <div className="text-xs font-extrabold text-[var(--ptxt)]">
+                  محوّل الفيديوهات الطويلة إلى باقة شورتس 9:16 فيرالية ⚡
+                </div>
+                <div className="text-[11px] text-[var(--pmuted)] leading-relaxed">
+                  يقوم بتحويل مشروعك الحالي ({currentProject.name}) إلى شورتس عمودية مستقلّة 9:16 بإزالة فواصل المنتصف تلقائياً وضبط أوقات اللعب السريعة وإضافة خطاف التشويق.
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 p-3 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+                <div className="flex items-center justify-between text-xs font-bold">
+                  <span>عدد الألغاز داخل كل شورتس</span>
+                  <span className="font-mono-nums text-[#00B050]">{slidesPerShort} أسئلة</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[1, 2, 3, 4].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => setSlidesPerShort(num)}
+                      className={`py-1.5 rounded-lg border text-xs font-mono-nums font-bold cursor-pointer transition-colors ${
+                        slidesPerShort === num
+                          ? 'bg-[#00B050] border-[#00B050] text-white'
+                          : 'bg-[var(--panel)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                      }`}
+                    >
+                      {num === 3 ? '3 (تصاعدي 🏆)' : num}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[var(--surface)] border border-[var(--pline)] cursor-pointer">
+                <div>
+                  <div className="text-xs font-bold">إضافة جمل تفاعل التصاعد (لايك 👍 · اشتراك 🔔 · تعليق 💬)</div>
+                  <div className="text-[10.5px] text-[var(--pmuted)]">
+                    يزوّد كل مستوى بدعوة تفاعل مخصصة بين الأسئلة
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={sliceCtas}
+                  onChange={(e) => setSliceCtas(e.target.checked)}
+                  className="w-4 h-4 accent-[#00B050] cursor-pointer shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[var(--surface)] border border-[var(--pline)] cursor-pointer">
+                <div>
+                  <div className="text-xs font-bold">إخفاء حل السؤال الأخير في كل شورتس 💬</div>
+                  <div className="text-[10.5px] text-[var(--pmuted)]">
+                    يدفع المشاهدين لكتابة الحل في التعليقات وإعادة مشاهدة المقطع
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={sliceCliffhanger}
+                  onChange={(e) => setSliceCliffhanger(e.target.checked)}
+                  className="w-4 h-4 accent-[#00B050] cursor-pointer shrink-0"
+                />
+              </label>
+
+              <button
+                type="button"
+                disabled={isBuilding}
+                onClick={() => void handleSliceIntoShorts()}
+                className="flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#00B050] hover:bg-[#00c85b] disabled:opacity-55 text-white text-xs font-extrabold transition-colors cursor-pointer"
+              >
+                <Zap className="w-4 h-4" />
+                <span>
+                  {isBuilding
+                    ? 'جارٍ التقطيع والحفظ...'
+                    : 'توليد وحفظ باقة الشورتس 9:16 في المكتبة'}
+                </span>
+              </button>
+
+              {generatedShorts.length > 0 && (
+                <div className="flex flex-col gap-2 p-3.5 rounded-xl bg-[#00B050]/10 border border-[#00B050]/45">
+                  <div className="text-xs font-extrabold text-[#00B050] dark:text-[#6ee7b7]">
+                    تم استخراج وحفظ {generatedShorts.length} مقاطع شورتس (9:16) بالمكتبة:
+                  </div>
+                  <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
+                    {generatedShorts.map((shortProj) => (
+                      <div
+                        key={shortProj.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--panel)] border border-[var(--pline)]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate">{shortProj.name}</div>
+                          <div className="text-[10px] text-[var(--pmuted)] font-mono-nums">
+                            {shortProj.slides.length} ألغاز · 9:16 جاهز
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectProject(shortProj);
                             onClose();
                           }}
                           className="px-3 py-1.5 rounded-lg bg-[#00B050] text-white text-[11px] font-bold cursor-pointer shrink-0"

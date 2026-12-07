@@ -878,6 +878,12 @@ function makeCloudSafeProjectJson(project: QuizProject): {
     const safeUrl = stripHeavyAsset(tpl.endCardAudio.dataUrl);
     tpl.endCardAudio = safeUrl ? { ...tpl.endCardAudio, dataUrl: safeUrl } : undefined;
   }
+  if (tpl.midEngagementAudio) {
+    const safeUrl = stripHeavyAsset(tpl.midEngagementAudio.dataUrl);
+    tpl.midEngagementAudio = safeUrl
+      ? { ...tpl.midEngagementAudio, dataUrl: safeUrl }
+      : undefined;
+  }
   if (tpl.aiPresenter) {
     tpl.aiPresenter = {
       ...tpl.aiPresenter,
@@ -946,6 +952,10 @@ function makeCloudSafeProjectJson(project: QuizProject): {
         const safeUrl = stripHeavyAsset(vo.explanation.dataUrl);
         vo.explanation = safeUrl ? { ...vo.explanation, dataUrl: safeUrl } : undefined;
       }
+      if (vo.engagement) {
+        const safeUrl = stripHeavyAsset(vo.engagement.dataUrl);
+        vo.engagement = safeUrl ? { ...vo.engagement, dataUrl: safeUrl } : undefined;
+      }
       next.voiceover = vo;
     }
     return next;
@@ -977,6 +987,7 @@ function makeCloudSafeProjectJson(project: QuizProject): {
         presenterPhotoDataUrl: undefined,
         introHookAudio: undefined,
         endCardAudio: undefined,
+        midEngagementAudio: undefined,
       },
     });
   }
@@ -1046,6 +1057,7 @@ function mergeLocalMediaIntoCloudProject(
             options: cs.voiceover.options || ls.voiceover?.options,
             answer: cs.voiceover.answer || ls.voiceover?.answer,
             explanation: cs.voiceover.explanation || ls.voiceover?.explanation,
+            engagement: cs.voiceover.engagement || ls.voiceover?.engagement,
           }
         : ls.voiceover,
     };
@@ -1098,6 +1110,8 @@ function mergeLocalMediaIntoCloudProject(
         cloudProject.template.presenterPhotoDataUrl || localProject.template.presenterPhotoDataUrl,
       introHookAudio: cloudProject.template.introHookAudio || localProject.template.introHookAudio,
       endCardAudio: cloudProject.template.endCardAudio || localProject.template.endCardAudio,
+      midEngagementAudio:
+        cloudProject.template.midEngagementAudio || localProject.template.midEngagementAudio,
       aiPresenter: cloudProject.template.aiPresenter
         ? {
             ...cloudProject.template.aiPresenter,

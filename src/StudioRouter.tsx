@@ -1,8 +1,9 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { StudioHomeHub } from './components/StudioHomeHub';
 import { CreateSeriesPage } from './components/series/CreateSeriesPage';
 import { startGlobalSeriesJobWatcher } from './services/backgroundSeriesSync';
-import { ProjectWorkspaceType, WORKSPACE_TYPES } from './types/quiz';
+import { ProjectWorkspaceType, SlideType, VIRAL_GAME_OPTIONS, WORKSPACE_TYPES } from './types/quiz';
 import { isAndroidNativeApp } from './utils/nativeDownload';
 
 const loadApp = () => import('./App');
@@ -26,8 +27,15 @@ const RouteLoadingFallback: React.FC<{ label?: string }> = ({
   </div>
 );
 
-type ParsedRoute =
-  | { view: 'studio'; projectId?: string; workspaceType?: ProjectWorkspaceType; returnSeriesId?: string }
+export type ParsedRoute =
+  | { view: 'hub' }
+  | {
+      view: 'studio';
+      projectId?: string;
+      workspaceType?: ProjectWorkspaceType;
+      gameSlideType?: SlideType;
+      returnSeriesId?: string;
+    }
   | { view: 'create' }
   | { view: 'series'; seriesId: string }
   | { view: 'challenge'; token: string };
@@ -40,7 +48,6 @@ function getNormalizedBasePath(): string {
 
 export function parseStudioRoute(pathname: string, search: string): ParsedRoute {
   const params = new URLSearchParams(search);
-  // Keep Capacitor APK Google OAuth web bridge intact
   if (!isAndroidNativeApp() && params.get('apk_login') === '1') {
     return { view: 'studio' };
   }
@@ -51,7 +58,6 @@ export function parseStudioRoute(pathname: string, search: string): ParsedRoute 
     rel = rel.slice(base.length) || '/';
   }
   if (!rel.startsWith('/')) rel = `/${rel}`;
-  // Strip trailing slash (except root)
   if (rel.length > 1 && rel.endsWith('/')) {
     rel = rel.slice(0, -1);
   }
@@ -70,18 +76,26 @@ export function parseStudioRoute(pathname: string, search: string): ParsedRoute 
     return { view: 'series', seriesId: decodeURIComponent(seriesMatch[1]) };
   }
 
+  if (rel === '/' || rel === '/hub') {
+    return { view: 'hub' };
+  }
+
   const wsMatch = rel.match(/^\/workspace\/([^/]+)$/);
   if (wsMatch) {
     const candidate = decodeURIComponent(wsMatch[1]) as ProjectWorkspaceType;
     const valid = WORKSPACE_TYPES.some((w) => w.id === candidate);
+    const gameParam = params.get('game') as SlideType | null;
+    const validGame =
+      gameParam && VIRAL_GAME_OPTIONS.some((g) => g.id === gameParam) ? gameParam : undefined;
     return {
       view: 'studio',
       workspaceType: valid ? candidate : undefined,
+      gameSlideType: validGame,
       returnSeriesId: params.get('seriesId') || undefined,
     };
   }
 
-  if (rel === '/' || rel === '/advanced') {
+  if (rel === '/advanced') {
     return {
       view: 'studio',
       returnSeriesId: params.get('seriesId') || undefined,
@@ -97,10 +111,10 @@ export function parseStudioRoute(pathname: string, search: string): ParsedRoute 
     };
   }
 
-  return { view: 'studio' };
+  return { view: 'hub' };
 }
 
-function buildAbsoluteHref(path: string): string {
+export function buildAbsoluteStudioHref(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
   const base = getNormalizedBasePath();
   return `${base}${normalized}`;
@@ -114,21 +128,14 @@ export const StudioRouter: React.FC = () => {
     window.addEventListener('popstate', onPopState);
     const stopWatcher = startGlobalSeriesJobWatcher();
 
-    // Warm up secondary route chunks quietly after first paint
-    const timer = window.setTimeout(() => {
-      void loadSeriesDashboardPage();
-      void loadApp();
-    }, 1200);
-
     return () => {
       window.removeEventListener('popstate', onPopState);
       stopWatcher();
-      window.clearTimeout(timer);
     };
   }, []);
 
   const navigate = useCallback((path: string) => {
-    const href = buildAbsoluteHref(path);
+    const href = buildAbsoluteStudioHref(path);
     if (window.location.protocol === 'file:') {
       window.location.hash = `#${path}`;
       setLocationTick((n) => n + 1);
@@ -153,9 +160,12 @@ export const StudioRouter: React.FC = () => {
         : window.location.search
       : '';
 
-  // Depend on locationTick so re-renders always resolve current URL
   void locationTick;
   const route = parseStudioRoute(currentPath, currentSearch);
+
+  if (route.view === 'hub') {
+    return <StudioHomeHub onNavigate={navigate} />;
+  }
 
   if (route.view === 'challenge') {
     return (
@@ -181,15 +191,16 @@ export const StudioRouter: React.FC = () => {
   }
 
   return (
-    <Suspense fallback={<RouteLoadingFallback label="جارٍ تحميل استوديو كويز برو..." />}>
+    <Suspense fallback={<RouteLoadingFallback label="جارٍ تحميل استوديو المشروع..." />}>
       <LazyApp
         initialProjectId={route.projectId}
         initialWorkspaceType={route.workspaceType}
-        returnLabel={route.returnSeriesId ? 'العودة للسلسلة' : undefined}
+        initialGameSlideType={route.gameSlideType}
+        returnLabel={route.returnSeriesId ? 'العودة للسلسلة' : 'البوابة'}
         onBackToStudio={
           route.returnSeriesId
             ? () => navigate(`/series/${encodeURIComponent(route.returnSeriesId!)}`)
-            : undefined
+            : () => navigate('/')
         }
         onOpenSeriesStudio={() => navigate('/create')}
       />

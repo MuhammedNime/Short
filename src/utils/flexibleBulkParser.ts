@@ -15,11 +15,15 @@ const normDigits = (s: string): string =>
   s.replace(/[٠-٩]/g, (d) => String(AR_DIGITS.indexOf(d)));
 
 const Q_HEADER_RE =
-  /^\s*(?:(?:السؤال|سؤال|س|Q)\s*[\d٠-٩]*\s*[).:\-/،]\s*|[\d٠-٩]+\s*[).:\-/،]\s+)/i;
+  /^\s*(?:(?:السؤال|سؤال|اللغز|لغز|س|Q|Riddle)\s*[\d٠-٩]*\s*[).:\-/،]\s*|[\d٠-٩]+\s*[).:\-/،]\s+)/i;
 const OPT_PREFIX_RE = /^\s*(?:[أابجدهـ]|[A-Da-d]|[1-4١-٤])\s*[).:\-،]\s+/;
 const BULLET_PREFIX_RE = /^\s*[-•●▪◆]\s+/;
 const ANSWER_LINE_RE =
-  /^\s*(?:الإجابة|الاجابة|الجواب|الحل|Correct(?:\s*Answer)?)(?:\s*الصحيحة|\s*الصحيح)?\s*[:：\-]\s*(.+)$/i;
+  /^\s*(?:الإجابة|الاجابة|الجواب|الحل|Correct(?:\s*Answer)?|Answer)(?:\s*الصحيحة|\s*الصحيح)?\s*[:：\-]\s*(.+)$/i;
+const REVEAL_EXPLANATION_RE =
+  /^\s*(?:كشف\s*اللغز|التفسير|التوضيح|السبب|السر|الشرح|التحليل|Reveal|Explanation)\s*[:：\-]\s*(.+)$/i;
+const HINT_LINE_RE =
+  /^\s*(?:تلميح\s*[\d٠-٩]*|التلميح\s*[\d٠-٩]*|Hint\s*\d*)\s*[:：\-]\s*(.+)$/i;
 const SOURCE_LINE_RE = /^\s*(?:—|-|المصدر\s*[:：]|سورة\s+|حديث\s+)/;
 
 const ACTION_TAG_MAP: Array<{ patterns: string[]; action: SceneCharacterAction }> = [
@@ -160,6 +164,24 @@ function parseJsonInput(
         explanationText: typeof obj.explanationText === 'string' ? obj.explanationText.trim() : '',
         explanationSource:
           typeof obj.explanationSource === 'string' ? obj.explanationSource.trim() : undefined,
+        imageDataUrl: typeof obj.imageDataUrl === 'string' ? obj.imageDataUrl : undefined,
+        imageName: typeof obj.imageName === 'string' ? obj.imageName : undefined,
+        revealImageDataUrl:
+          typeof obj.revealImageDataUrl === 'string' ? obj.revealImageDataUrl : undefined,
+        revealImageName:
+          typeof obj.revealImageName === 'string' ? obj.revealImageName : undefined,
+        spotDiffTarget:
+          obj.spotDiffTarget && typeof obj.spotDiffTarget === 'object'
+            ? (obj.spotDiffTarget as QuestionSlide['spotDiffTarget'])
+            : undefined,
+        cipherVisualMode:
+          obj.cipherVisualMode === 'opticalGrid' || obj.cipherVisualMode === 'tiles'
+            ? obj.cipherVisualMode
+            : undefined,
+        secondaryQuestion:
+          typeof obj.secondaryQuestion === 'string' ? obj.secondaryQuestion : undefined,
+        secondaryExplanation:
+          typeof obj.secondaryExplanation === 'string' ? obj.secondaryExplanation : undefined,
         speakerNames: Array.isArray(obj.speakerNames)
           ? [String(obj.speakerNames[0] ?? ''), String(obj.speakerNames[1] ?? '')]
           : undefined,
@@ -380,9 +402,9 @@ function splitAutoBlocks(trimmed: string, splitMode: BulkSplitMode): string[] {
       .filter(Boolean);
   }
 
-  // 'auto': First split by blank lines
+  // 'auto': First split by blank lines or horizontal dividers (--- / ===)
   const blankBlocks = trimmed
-    .split(/\r?\n\s*\n+/)
+    .split(/\r?\n\s*(?:---+|\*\*\*+|===+)\s*\r?\n|\r?\n\s*\n+/)
     .map((b) => b.trim())
     .filter(Boolean);
 
@@ -401,7 +423,7 @@ function splitAutoBlocks(trimmed: string, splitMode: BulkSplitMode): string[] {
     return lines;
   }
 
-  // Check if lines contain explicit numbered/question headers ("1- ", "س1:", "السؤال 1") without blank lines
+  // Check if lines contain explicit numbered/question headers ("1- ", "س1:", "اللغز 1:") without blank lines
   const headerIndices: number[] = [];
   let lastHeaderNum: number | null = null;
   lines.forEach((line, i) => {
@@ -409,7 +431,8 @@ function splitAutoBlocks(trimmed: string, splitMode: BulkSplitMode): string[] {
       headerIndices.length > 0 ? i - headerIndices[headerIndices.length - 1] : 99;
     if (prevCount < 2) return;
 
-    const isNamedHeader = /^\s*(?:السؤال|سؤال|س|Q)\s*[\d٠-٩]*\s*[).:\-/،]/i.test(line);
+    const isNamedHeader =
+      /^\s*(?:السؤال|سؤال|اللغز|لغز|س|Q|Riddle)\s*[\d٠-٩]*\s*[).:\-/،]/i.test(line);
     if (isNamedHeader) {
       headerIndices.push(i);
       lastHeaderNum = null;
@@ -636,12 +659,16 @@ export function parseFlexibleBulkImportText(
       return;
     }
 
-    // 2d) 2-line Q & A block ("س: ..." / "ج: ..." or Question + Answer)
+    // 2d) 2-line Q & A block ("س: ..." / "ج: ..." or Riddle + Solution or Question + Answer)
     if (lines.length === 2 && formatOverride === 'auto') {
+      const looksRiddleHeader = /^\s*(?:اللغز|لغز|Riddle)\b/i.test(lines[0]);
       const q = lines[0].replace(Q_HEADER_RE, '').trim() || lines[0];
       const line2 = lines[1];
       const ansMatch = line2.match(ANSWER_LINE_RE);
-      const ans = (ansMatch ? ansMatch[1] : line2).replace(OPT_PREFIX_RE, '').trim();
+      const revMatch = line2.match(REVEAL_EXPLANATION_RE);
+      const ans = (ansMatch ? ansMatch[1] : revMatch ? revMatch[1] : line2)
+        .replace(OPT_PREFIX_RE, '')
+        .trim();
       const isTf = /^(?:صح|خطأ|غلط|true|false)$/i.test(ans.replace(/[*✓✔+\s]/g, ''));
       if (isTf) {
         const isFalse = /خطأ|غلط|false/i.test(ans);
@@ -654,6 +681,17 @@ export function parseFlexibleBulkImportText(
           options: ['صح', 'خطأ', '', ''],
           correctIndex: isFalse ? 1 : 0,
           explanationText: '',
+        });
+      } else if (looksRiddleHeader || Boolean(ansMatch) || Boolean(revMatch)) {
+        parsed.push({
+          id: createUniqueId(`imp-${bIdx + 1}`),
+          slideType: 'clues',
+          category: defaultCategory,
+          badgeText: `🔍 لغز وحل · ${parsed.length + 1}`,
+          question: q,
+          options: ['ركّز في تفاصيل اللغز...', '', '', ans],
+          correctIndex: 3,
+          explanationText: revMatch ? revMatch[1].trim() : `الإجابة الصحيحة: ${ans}`,
         });
       } else {
         parsed.push({
@@ -670,20 +708,76 @@ export function parseFlexibleBulkImportText(
       return;
     }
 
-    // 2e) Multi-line quiz block
+    // 2e) Multi-line quiz or detective riddle block
+    const looksRiddleHeader = /^\s*(?:اللغز|لغز|Riddle)\b/i.test(lines[0]);
     const rawQuestion = lines[0].replace(Q_HEADER_RE, '').trim() || lines[0];
     const bodyLines = lines.slice(1);
 
-    // Separate explicit "الإجابة:" lines and explanation lines from option lines
+    // Separate explicit Answer ("الحل:" / "الإجابة:"), Reveal ("كشف اللغز:" / "التفسير:"), and Hints ("تلميح:")
     let explicitAnswerLine: string | null = null;
+    const explicitRevealLines: string[] = [];
+    const explicitHintLines: string[] = [];
     const candidateLines: string[] = [];
     for (const l of bodyLines) {
-      const m = l.match(ANSWER_LINE_RE);
-      if (m && explicitAnswerLine === null) {
-        explicitAnswerLine = m[1].trim();
-      } else {
-        candidateLines.push(l);
+      const am = l.match(ANSWER_LINE_RE);
+      if (am && explicitAnswerLine === null) {
+        explicitAnswerLine = am[1].trim();
+        continue;
       }
+      const rm = l.match(REVEAL_EXPLANATION_RE);
+      if (rm) {
+        explicitRevealLines.push(rm[1].trim());
+        continue;
+      }
+      const hm = l.match(HINT_LINE_RE);
+      if (hm) {
+        explicitHintLines.push(hm[1].trim());
+        continue;
+      }
+      candidateLines.push(l);
+    }
+
+    // Detect Detective Riddle / Mystery Clues mode automatically
+    const isAutoDetectiveRiddle =
+      formatOverride === 'clues' ||
+      (formatOverride === 'auto' &&
+        (explicitHintLines.length > 0 ||
+          ((looksRiddleHeader || Boolean(explicitAnswerLine) || explicitRevealLines.length > 0) &&
+            candidateLines.length <= 2 &&
+            !(
+              candidateLines.length === 2 &&
+              /^(?:صح|خطأ|غلط|true|false)$/i.test(
+                (candidateLines[0] || '').replace(/[*✓✔+\s]/g, '')
+              )
+            ))));
+
+    if (isAutoDetectiveRiddle && (explicitAnswerLine || explicitHintLines.length > 0 || explicitRevealLines.length > 0)) {
+      const hintPool = [
+        ...explicitHintLines,
+        ...candidateLines.map((cl) => stripOptionDecorators(cl).clean),
+      ].filter(Boolean);
+      const ans =
+        explicitAnswerLine ||
+        (hintPool.length >= 4 ? hintPool[3] : undefined) ||
+        explicitRevealLines[0] ||
+        'الإجابة';
+      const cluesOpts: [string, string, string, string] = [
+        hintPool[0] || 'ركّز في تفاصيل الموقف بدقة...',
+        hintPool[1] || '',
+        hintPool[2] || '',
+        ans,
+      ];
+      parsed.push({
+        id: createUniqueId(`imp-${bIdx + 1}`),
+        slideType: 'clues',
+        category: defaultCategory,
+        badgeText: `🔍 كشف اللغز · ${parsed.length + 1}`,
+        question: rawQuestion,
+        options: cluesOpts,
+        correctIndex: 3,
+        explanationText: explicitRevealLines.join(' ').trim(),
+      });
+      return;
     }
 
     // Determine effective format
@@ -709,7 +803,9 @@ export function parseFlexibleBulkImportText(
         else if (/خطأ|غلط|false|الثاني/i.test(explicitAnswerLine)) correctIndex = 1;
         else if (/صح|true|الأول/i.test(explicitAnswerLine)) correctIndex = 0;
       }
-      const explanationText = candidateLines.slice(2).join(' ');
+      const explanationText = [...candidateLines.slice(2), ...explicitRevealLines]
+        .filter(Boolean)
+        .join(' ');
       parsed.push({
         id: createUniqueId(`imp-${bIdx + 1}`),
         slideType: effType,
@@ -749,7 +845,9 @@ export function parseFlexibleBulkImportText(
           if (matchIdx >= 0 && matchIdx <= 2) correctIndex = matchIdx as 0 | 1 | 2;
         }
       }
-      const explanationText = candidateLines.slice(3).join(' ');
+      const explanationText = [...candidateLines.slice(3), ...explicitRevealLines]
+        .filter(Boolean)
+        .join(' ');
       parsed.push({
         id: createUniqueId(`imp-${bIdx + 1}`),
         slideType: 'multiple3',
@@ -779,7 +877,9 @@ export function parseFlexibleBulkImportText(
         if (matchIdx >= 0 && matchIdx <= 3) correctIndex = matchIdx as 0 | 1 | 2 | 3;
       }
     }
-    const explanationText = candidateLines.slice(4).join(' ');
+    const explanationText = [...candidateLines.slice(4), ...explicitRevealLines]
+      .filter(Boolean)
+      .join(' ');
     parsed.push({
       id: createUniqueId(`imp-${bIdx + 1}`),
       slideType: effType,

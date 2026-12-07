@@ -62,6 +62,7 @@ import {
   pushBankQuestionsToCloud,
 } from '../services/firebaseClient';
 import {
+  DEFAULT_ENGAGEMENT_CTA_TEXT,
   ImageChallengeMode,
   ImageFitMode,
   OptionImagePlacement,
@@ -410,7 +411,7 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
   const setClipOnSlide = (
     slideIdx: number,
     baseSlide: QuestionSlide,
-    target: 'question' | 'answer' | 'explanation' | 0 | 1 | 2 | 3,
+    target: 'question' | 'answer' | 'explanation' | 'engagement' | 0 | 1 | 2 | 3,
     clip: SlideAudioClip | undefined
   ): QuestionSlide => {
     const currentVoiceover = baseSlide.voiceover ?? {};
@@ -430,6 +431,11 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
       nextSlide = {
         ...baseSlide,
         voiceover: { ...currentVoiceover, explanation: clip },
+      };
+    } else if (target === 'engagement') {
+      nextSlide = {
+        ...baseSlide,
+        voiceover: { ...currentVoiceover, engagement: clip },
       };
     } else {
       const nextOpts = [
@@ -452,7 +458,7 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
   };
 
   const handleGenerateSingleFieldVoice = async (
-    target: 'question' | 'answer' | 'explanation' | 0 | 1 | 2 | 3
+    target: 'question' | 'answer' | 'explanation' | 'engagement' | 0 | 1 | 2 | 3
   ) => {
     try {
       soundEngine.getContext();
@@ -473,6 +479,13 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
     } else if (target === 'explanation') {
       textToSpeak = getSlideSpokenExplanation(activeSlide);
       fileName = 'ai-explanation.wav';
+      voiceToUse = dualVoiceEnabled ? secondaryAiVoice : aiVoiceName;
+    } else if (target === 'engagement') {
+      textToSpeak =
+        (activeSlide.engagementCtaText || '').trim() ||
+        (template?.midEngagementText || '').trim() ||
+        DEFAULT_ENGAGEMENT_CTA_TEXT;
+      fileName = `ai-s${activeIndex + 1}-engagement.wav`;
       voiceToUse = dualVoiceEnabled ? secondaryAiVoice : aiVoiceName;
     } else {
       textToSpeak = getSlideSpokenOption(activeSlide, target);
@@ -754,7 +767,7 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
   };
 
   const handleUploadVoiceover = async (
-    target: 'question' | 'answer' | 0 | 1 | 2 | 3,
+    target: 'question' | 'answer' | 'engagement' | 0 | 1 | 2 | 3,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
@@ -795,6 +808,57 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
       slideBgFit: activeSlide.slideBgFit ?? 'cover',
     });
     e.target.value = '';
+  };
+
+  const handleUploadRevealImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const dataUrl = await readFileAsDataUrl(file);
+    onUpdateSlide(activeIndex, {
+      ...activeSlide,
+      revealImageDataUrl: dataUrl,
+      revealImageName: file.name,
+    });
+    e.target.value = '';
+  };
+
+  const handleGenerateSlideRevealImage = async () => {
+    if (isGeneratingImage) return;
+    const correctAns =
+      activeSlide.slideType === 'clues'
+        ? activeSlide.options[3]
+        : activeSlide.options[activeSlide.correctIndex];
+    const subject = (
+      activeSlide.explanationText ||
+      correctAns ||
+      activeSlide.question ||
+      ''
+    ).trim();
+    if (!subject) {
+      setVoiceError('اكتب الحل أو تفسير كشف اللغز أولاً لتوليد صورة التوضيح.');
+      return;
+    }
+    setVoiceError('');
+    setIsGeneratingImage(true);
+    try {
+      const promptTitle = `كشف اللغز وتوضيح الحل: ${correctAns || subject} (${activeSlide.question})`;
+      const res = await generateSlidePuzzleIllustration(
+        promptTitle,
+        activeSlide.category,
+        activeSlide.explanationText || correctAns
+      );
+      onUpdateSlide(activeIndex, {
+        ...activeSlide,
+        revealImageDataUrl: res.dataUrl,
+        revealImageName: res.imageName || 'riddle-reveal-proof.png',
+      });
+    } catch (err) {
+      setVoiceError(
+        err instanceof Error ? err.message : 'تعذر توليد صورة كشف اللغز بالذكاء الاصطناعي.'
+      );
+    } finally {
+      setIsGeneratingImage(false);
+    }
   };
 
   const handleGenerateSlidePuzzleImage = async () => {
@@ -881,7 +945,9 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
     }
   };
 
-  const removeVoiceover = (target: 'question' | 'answer' | 0 | 1 | 2 | 3) => {
+  const removeVoiceover = (
+    target: 'question' | 'answer' | 'explanation' | 'engagement' | 0 | 1 | 2 | 3
+  ) => {
     setClipOnSlide(activeIndex, activeSlide, target, undefined);
   };
 
@@ -1194,6 +1260,34 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
                   <span>تشويق آخر سؤال للتعليقات</span>
                 </button>
               </>
+            )}
+            {onUpdateAllSlides && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('selection');
+                  onUpdateAllSlides((prev) => {
+                    const insertAt = Math.min(prev.length, Math.max(0, activeIndex + 1));
+                    const breakSlide: QuestionSlide = {
+                      ...createStarterSlideForType('quoteCard'),
+                      id: `break-cta-${Date.now().toString(36)}`,
+                      badgeText: '👍 استراحة تفاعل',
+                      question: 'لو عجبك التحدي لحد الآن اضغط لايك واشترك! 🔔',
+                      options: ['كم جبت لحد الآن؟ اكتب نتيجتك في التعليقات 👇💬', '', '', ''],
+                      explanationText: 'نكمل السؤال التالي فوراً ⚡',
+                      sceneDurationSec: 3.4,
+                    };
+                    const next = [...prev];
+                    next.splice(insertAt, 0, breakSlide);
+                    return next;
+                  });
+                  onSelectSlide(Math.min(slides.length, activeIndex + 1));
+                }}
+                title="إدراج شريحة تفاعل مستقلة (لايك / اشتراك / تعليق) بعد الشريحة الحالية مباشرة"
+                className="flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[var(--surface)] hover:border-[#00B050] text-[var(--ptxt)] border border-[var(--pline)] text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>👍 شريحة تفاعل بعد الحالية</span>
+              </button>
             )}
             {onUpdateAllSlides && slides.length >= 6 && (
               <button
@@ -2169,6 +2263,15 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
             onChange={(e) => void handleUploadSlideBgImage(e)}
             className="hidden"
           />
+          <input
+            ref={(el) => {
+              fileInputsRef.current['revealImage'] = el;
+            }}
+            type="file"
+            accept="image/*"
+            onChange={(e) => void handleUploadRevealImage(e)}
+            className="hidden"
+          />
 
           {/* 1. Custom Per-Slide Full Background */}
           {activeSlide.slideBgDataUrl && (
@@ -2787,6 +2890,124 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
                           </span>
                         </label>
                       )}
+
+                    {/* Spot-the-Difference Pinpoint Ring Coordinates */}
+                    <div className="flex flex-col gap-1.5 pt-2 border-t border-[var(--pline)]/50">
+                      <label className="flex items-center justify-between gap-2 cursor-pointer">
+                        <span className="text-[11px] font-bold text-[#00B050] dark:text-[#6ee7b7]">
+                          تحديد دائرة الاختلاف/الهدف بدقة على الصورة 🎯
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(activeSlide.spotDiffTarget)}
+                          onChange={(e) => {
+                            triggerHaptic('selection');
+                            onUpdateSlide(activeIndex, {
+                              ...activeSlide,
+                              spotDiffTarget: e.target.checked
+                                ? { xPct: 50, yPct: 50, radiusPct: 12, label: '' }
+                                : undefined,
+                            });
+                          }}
+                          className="w-3.5 h-3.5 accent-[#00B050] rounded cursor-pointer"
+                        />
+                      </label>
+
+                      {activeSlide.spotDiffTarget && (
+                        <div className="flex flex-col gap-1.5 p-2 rounded-lg bg-[var(--panel)] border border-[var(--pline)]">
+                          <div className="grid grid-cols-2 gap-2 text-[10.5px]">
+                            <label className="flex flex-col gap-0.5 text-[var(--pmuted)]">
+                              <div className="flex justify-between">
+                                <span>أفقي (X)</span>
+                                <span className="font-mono-nums text-[var(--ptxt)]">
+                                  {Math.round(activeSlide.spotDiffTarget.xPct)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={8}
+                                max={92}
+                                step={1}
+                                value={activeSlide.spotDiffTarget.xPct}
+                                onChange={(e) =>
+                                  onUpdateSlide(activeIndex, {
+                                    ...activeSlide,
+                                    spotDiffTarget: {
+                                      ...activeSlide.spotDiffTarget!,
+                                      xPct: parseInt(e.target.value, 10),
+                                    },
+                                  })
+                                }
+                              />
+                            </label>
+                            <label className="flex flex-col gap-0.5 text-[var(--pmuted)]">
+                              <div className="flex justify-between">
+                                <span>عمودي (Y)</span>
+                                <span className="font-mono-nums text-[var(--ptxt)]">
+                                  {Math.round(activeSlide.spotDiffTarget.yPct)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={8}
+                                max={92}
+                                step={1}
+                                value={activeSlide.spotDiffTarget.yPct}
+                                onChange={(e) =>
+                                  onUpdateSlide(activeIndex, {
+                                    ...activeSlide,
+                                    spotDiffTarget: {
+                                      ...activeSlide.spotDiffTarget!,
+                                      yPct: parseInt(e.target.value, 10),
+                                    },
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+                          <div className="flex items-center gap-2 text-[10.5px]">
+                            <label className="flex items-center gap-1.5 text-[var(--pmuted)] shrink-0">
+                              <span>نصف القطر</span>
+                              <input
+                                type="range"
+                                min={6}
+                                max={28}
+                                step={1}
+                                value={activeSlide.spotDiffTarget.radiusPct ?? 12}
+                                onChange={(e) =>
+                                  onUpdateSlide(activeIndex, {
+                                    ...activeSlide,
+                                    spotDiffTarget: {
+                                      ...activeSlide.spotDiffTarget!,
+                                      radiusPct: parseInt(e.target.value, 10),
+                                    },
+                                  })
+                                }
+                                className="w-20"
+                              />
+                              <span className="font-mono-nums text-[var(--ptxt)]">
+                                {Math.round(activeSlide.spotDiffTarget.radiusPct ?? 12)}%
+                              </span>
+                            </label>
+                            <input
+                              type="text"
+                              value={activeSlide.spotDiffTarget.label || ''}
+                              onChange={(e) =>
+                                onUpdateSlide(activeIndex, {
+                                  ...activeSlide,
+                                  spotDiffTarget: {
+                                    ...activeSlide.spotDiffTarget!,
+                                    label: e.target.value,
+                                  },
+                                })
+                              }
+                              placeholder="وصف الاختلاف عند الكشف..."
+                              className="flex-1 min-w-0 px-2 py-1 rounded-md bg-[var(--surface)] border border-[var(--pline)] text-[10.5px] text-[var(--ptxt)] focus:border-[#00B050] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
               </div>
@@ -2856,6 +3077,88 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
               </>
             )}
           </div>
+
+          {/* 3. Dedicated Answer Reveal Proof Image (crossfades cleanly on reveal) */}
+          {activeSlide.revealImageDataUrl ? (
+            <div className="flex items-center justify-between gap-2 w-full p-2.5 rounded-lg bg-[#00B050]/10 border border-[#00B050]/45">
+              <div className="flex items-center gap-2 min-w-0">
+                <img
+                  src={activeSlide.revealImageDataUrl}
+                  alt="صورة كشف اللغز"
+                  className="w-10 h-10 rounded-md object-cover border border-[#00B050]/60 shrink-0"
+                />
+                <div className="flex flex-col min-w-0">
+                  <span className="text-[10.5px] font-extrabold text-[#00B050] dark:text-[#6ee7b7]">
+                    🔍 صورة كشف اللغز والإثبات (تظهر عند الحل)
+                  </span>
+                  <span className="text-[11px] text-[var(--ptxt)] truncate">
+                    {activeSlide.revealImageName || 'صورة التوضيح عند الكشف'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={isGeneratingImage}
+                  onClick={() => void handleGenerateSlideRevealImage()}
+                  title="إعادة رسم صورة كشف اللغز بالذكاء"
+                  className="p-1.5 rounded-md bg-[var(--panel)] border border-[var(--pline)] hover:border-[#00B050] text-[#00B050] cursor-pointer"
+                >
+                  {isGeneratingImage ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputsRef.current['revealImage']?.click()}
+                  title="استبدال صورة الكشف"
+                  className="p-1.5 rounded-md bg-[var(--panel)] border border-[var(--pline)] hover:border-[var(--gold)] text-[var(--ptxt)] cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateSlide(activeIndex, {
+                      ...activeSlide,
+                      revealImageDataUrl: undefined,
+                      revealImageName: undefined,
+                    })
+                  }
+                  title="حذف صورة كشف اللغز"
+                  className="p-1.5 rounded-md text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5 w-full">
+              <button
+                type="button"
+                onClick={() => fileInputsRef.current['revealImage']?.click()}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] hover:border-[#00B050] border border-[var(--pline)] text-[11px] font-medium text-[var(--ptxt)] transition-colors cursor-pointer"
+              >
+                <ImagePlus className="w-3.5 h-3.5 text-[#00B050]" />
+                <span>+ صورة كشف اللغز عند الحل</span>
+              </button>
+              <button
+                type="button"
+                disabled={isGeneratingImage}
+                onClick={() => void handleGenerateSlideRevealImage()}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#00B050]/10 hover:bg-[#00B050]/20 border border-[#00B050]/40 disabled:opacity-50 text-[11px] font-bold text-[#00B050] dark:text-[#6ee7b7] transition-colors cursor-pointer"
+              >
+                {isGeneratingImage ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>✨ رسم صورة كشف اللغز بالذكاء</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -3301,6 +3604,44 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
                 }`}
               >
                 ⬇️ أقل
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeSlideType === 'wordCipher' && (
+          <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+            <span className="text-[11px] font-bold text-[var(--pmuted)]">
+              نمط عرض الكلمة السرية:
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('selection');
+                  onUpdateSlide(activeIndex, { ...activeSlide, cipherVisualMode: 'tiles' });
+                }}
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                  (activeSlide.cipherVisualMode || 'tiles') === 'tiles'
+                    ? 'bg-[#00B050] border-[#00B050] text-white'
+                    : 'bg-[var(--panel)] border-[var(--pline)] text-[var(--pmuted)]'
+                }`}
+              >
+                🔤 مربعات الحروف
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('selection');
+                  onUpdateSlide(activeIndex, { ...activeSlide, cipherVisualMode: 'opticalGrid' });
+                }}
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                  activeSlide.cipherVisualMode === 'opticalGrid'
+                    ? 'bg-[var(--gold)] border-[var(--gold)] text-[#0c0c0c]'
+                    : 'bg-[var(--panel)] border-[var(--pline)] text-[var(--pmuted)]'
+                }`}
+              >
+                👀 شبكة بصرية مموهة («لغز فقط»)
               </button>
             </div>
           </div>
@@ -4189,6 +4530,46 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
           )}
         </div>
 
+        {/* Simultaneous Dual-Language Subtitles Fields */}
+        <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-[var(--ptxt)]">
+              الترجمة الثنائية المتزامنة للشريحة (Dual Captions 🌐)
+            </span>
+            <span className="text-[10px] text-[var(--pmuted)]">
+              تظهر أسفل الكابشن وتُدمج في ملفات SRT/VTT
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            <input
+              type="text"
+              value={activeSlide.secondaryQuestion || ''}
+              onChange={(e) =>
+                onUpdateSlide(activeIndex, {
+                  ...activeSlide,
+                  secondaryQuestion: e.target.value,
+                })
+              }
+              placeholder="ترجمة نص السؤال (English / Français)..."
+              dir="auto"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] text-[11px] text-[var(--ptxt)] placeholder:text-[var(--pmuted)] focus:border-[#00B050] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={activeSlide.secondaryExplanation || ''}
+              onChange={(e) =>
+                onUpdateSlide(activeIndex, {
+                  ...activeSlide,
+                  secondaryExplanation: e.target.value,
+                })
+              }
+              placeholder="ترجمة الشرح أو الحل (عند الكشف)..."
+              dir="auto"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] text-[11px] text-[var(--ptxt)] placeholder:text-[var(--pmuted)] focus:border-[#00B050] focus:outline-none"
+            />
+          </div>
+        </div>
+
         {!isNarrativeMode && (
           <label className="flex items-start justify-between gap-2.5 p-2.5 rounded-xl border border-amber-500/35 bg-amber-950/20 cursor-pointer">
             <div className="flex flex-col gap-0.5">
@@ -4239,6 +4620,179 @@ export const SlidesEditorPanel: React.FC<SlidesEditorPanelProps> = ({
               />
             </label>
           )}
+
+        {/* Post-Answer Engagement CTA (Between question audio and next question) */}
+        <div className="flex flex-col gap-2 p-2.5 rounded-xl border border-[#00B050]/35 bg-[#00B050]/6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-bold text-[var(--ptxt)]">
+                تفاعل بين الصوت والصوت بعد هذا السؤال (لايك 👍 · اشتراك 🔔 · تعليق 💬)
+              </span>
+              <span className="text-[10.5px] text-[var(--pmuted)]">
+                يُعرض بانر أنيق مع صوتك أو صوت ذكي مباشرة بعد كشف الجواب وقبل بدء السؤال التالي
+              </span>
+            </div>
+            {(Boolean((activeSlide.engagementCtaText || '').trim()) ||
+              Boolean(activeSlide.voiceover?.engagement?.dataUrl)) && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSlide(activeIndex, {
+                    ...activeSlide,
+                    engagementCtaText: undefined,
+                    engagementCtaDuration: undefined,
+                    voiceover: activeSlide.voiceover
+                      ? { ...activeSlide.voiceover, engagement: undefined }
+                      : undefined,
+                  })
+                }
+                className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-[10.5px] font-bold text-rose-400 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                إزالة التفاعل
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              'لو حلّيت السؤال صح 👍 حط لايك واشترك! 🔔',
+              'كم جبت لحد الآن؟ اكتب نتيجتك بالتعليقات 👇💬',
+              'اشترك معنا وفعّل الجرس لتحديات أقوى! 🔔',
+            ].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  triggerHaptic('selection');
+                  onUpdateSlide(activeIndex, {
+                    ...activeSlide,
+                    engagementCtaText: preset,
+                  });
+                }}
+                className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                  activeSlide.engagementCtaText === preset
+                    ? 'bg-[#00B050]/20 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7]'
+                    : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                }`}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          <input
+            type="text"
+            value={activeSlide.engagementCtaText ?? ''}
+            onChange={(e) =>
+              onUpdateSlide(activeIndex, {
+                ...activeSlide,
+                engagementCtaText: e.target.value,
+              })
+            }
+            placeholder="مثال: لو حلّيت السؤال حط لايك واشترك بالتعليقات! (اتركه فارغاً للتعطيل)"
+            className="w-full px-3 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--pline)] text-xs text-[var(--ptxt)] focus:border-[#00B050] focus:outline-none"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                ref={(el) => {
+                  fileInputsRef.current['engagement'] = el;
+                }}
+                type="file"
+                accept="audio/*"
+                onChange={(e) => void handleUploadVoiceover('engagement', e)}
+                className="hidden"
+              />
+              {activeSlide.voiceover?.engagement?.dataUrl ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeSlide.voiceover?.engagement) {
+                        soundEngine.getContext();
+                        void soundEngine.playClip(activeSlide.voiceover.engagement, 1);
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#00B050]/18 text-[#00B050] dark:text-[#6ee7b7] border border-[#00B050]/40 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span className="font-mono-nums">
+                      تشغيل ({activeSlide.voiceover.engagement.duration.toFixed(1)} ث)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeVoiceover('engagement')}
+                    title="حذف صوت التفاعل"
+                    className="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15 border border-rose-500/30 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={isVoicing}
+                    onClick={() => void handleGenerateSingleFieldVoice('engagement')}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#00B050]/15 hover:bg-[#00B050]/28 text-[#00B050] dark:text-[#6ee7b7] border border-[#00B050]/40 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {voicingTarget === 'engagement' ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    <span>توليد صوت التفاعل</span>
+                  </button>
+                  <MicRecordButton
+                    label="تسجيل"
+                    fileNameBase={`mic-s${activeIndex + 1}-engage`}
+                    disabled={isVoicing}
+                    onRecorded={(clip) =>
+                      setClipOnSlide(activeIndex, activeSlide, 'engagement', clip)
+                    }
+                    onError={(msg) => setVoiceError(msg)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputsRef.current['engagement']?.click()}
+                    className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--surface)] hover:border-[var(--gold)] border border-[var(--pline)] text-[var(--ptxt)] text-[11px] font-medium cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3 text-[#00B050]" />
+                    <span>ملف صوتي</span>
+                  </button>
+                </>
+              )}
+            </div>
+
+            {!activeSlide.voiceover?.engagement?.dataUrl &&
+              Boolean((activeSlide.engagementCtaText || '').trim()) && (
+                <div className="flex items-center gap-1 text-[10.5px] text-[var(--pmuted)]">
+                  <span>مدة الظهور:</span>
+                  {[1.8, 2.4, 3.2, 4.0].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() =>
+                        onUpdateSlide(activeIndex, {
+                          ...activeSlide,
+                          engagementCtaDuration: sec,
+                        })
+                      }
+                      className={`px-1.5 py-0.5 rounded border font-mono-nums cursor-pointer ${
+                        Math.abs((activeSlide.engagementCtaDuration ?? 2.4) - sec) < 0.1
+                          ? 'bg-[#00B050]/20 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7] font-bold'
+                          : 'bg-[var(--surface)] border-[var(--pline)]'
+                      }`}
+                    >
+                      {sec}ث
+                    </button>
+                  ))}
+                </div>
+              )}
+          </div>
+        </div>
 
         {/* Independent Spoken Arabic TTS Pronunciation Editor (Never changes visual text) */}
         <div className="rounded-xl border border-[var(--pline)] bg-[var(--surface)]/75 overflow-hidden">

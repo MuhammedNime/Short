@@ -65,6 +65,7 @@ import {
   applyAnalyzerAutoFixes,
 } from '../utils/projectAnalyzer';
 import { generateProjectSrt } from '../utils/subtitleExport';
+import { adaptTemplateForAspectRatio } from '../utils/marathonBlueprints';
 import { recordYouTubePublishToCalendarAsync } from '../storage/calendarStore';
 import { GoogleSignInButton } from './YouTubePublishPanel';
 
@@ -181,6 +182,10 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
   const [secondResult, setSecondResult] = useState<ExportResult | null>(null);
   const [secondVideoUrl, setSecondVideoUrl] = useState<string | null>(null);
   const [secondFileName, setSecondFileName] = useState<string>('');
+  const [thirdResult, setThirdResult] = useState<ExportResult | null>(null);
+  const [thirdVideoUrl, setThirdVideoUrl] = useState<string | null>(null);
+  const [thirdFileName, setThirdFileName] = useState<string>('');
+  const [includeSquareTrio, setIncludeSquareTrio] = useState<boolean>(false);
   const [batchDoneCount, setBatchDoneCount] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [isExportingWav, setIsExportingWav] = useState(false);
@@ -445,9 +450,15 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
+    setThirdVideoUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setResult(null);
     setSecondResult(null);
     setSecondFileName('');
+    setThirdResult(null);
+    setThirdFileName('');
     setYtResult(null);
     setConfirmUploadOpen(false);
     setBatchDoneCount(0);
@@ -458,15 +469,19 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
     try {
       const exportSlides = getActiveExportSlides(activeProject.slides);
       const ts = Date.now();
+      const totalVariants = includeSquareTrio ? 3 : 2;
+      const weight = 1 / totalVariants;
+
       // 1) Render 9:16 Vertical Shorts version
+      const tpl9x16 = adaptTemplateForAspectRatio(activeProject.template, '9:16');
       const res9x16 = await exportQuizVideo(
         exportSlides,
-        { ...activeProject.template, aspectRatio: '9:16' },
+        tpl9x16,
         activeProject.timing,
         activeProject.audio,
         (p) => {
           setProgress({
-            progress: p.progress * 0.5,
+            progress: p.progress * weight,
             currentTime: p.currentTime,
             totalDuration: p.totalDuration,
             statusText: `النسخة العمودية 9:16: ${p.statusText || 'جارٍ التصدير...'}`,
@@ -486,14 +501,15 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
       }
 
       // 2) Render 16:9 Horizontal YouTube version
+      const tpl16x9 = adaptTemplateForAspectRatio(activeProject.template, '16:9');
       const res16x9 = await exportQuizVideo(
         exportSlides,
-        { ...activeProject.template, aspectRatio: '16:9' },
+        tpl16x9,
         activeProject.timing,
         activeProject.audio,
         (p) => {
           setProgress({
-            progress: 0.5 + p.progress * 0.5,
+            progress: weight + p.progress * weight,
             currentTime: p.currentTime,
             totalDuration: p.totalDuration,
             statusText: `النسخة الأفقية 16:9: ${p.statusText || 'جارٍ التصدير...'}`,
@@ -512,20 +528,61 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
         await saveOrDownloadBlob(res16x9.blob, name16x9, res16x9.mimeType);
       }
 
+      // 3) Optional 1:1 Square Social version
+      let res1x1: ExportResult | null = null;
+      let name1x1 = '';
+      if (includeSquareTrio) {
+        const tpl1x1 = adaptTemplateForAspectRatio(activeProject.template, '1:1');
+        res1x1 = await exportQuizVideo(
+          exportSlides,
+          tpl1x1,
+          activeProject.timing,
+          activeProject.audio,
+          (p) => {
+            setProgress({
+              progress: weight * 2 + p.progress * weight,
+              currentTime: p.currentTime,
+              totalDuration: p.totalDuration,
+              statusText: `النسخة المربعة 1:1: ${p.statusText || 'جارٍ التصدير...'}`,
+            });
+          },
+          controller.signal,
+          {
+            formatPreference: overrideFormat ?? formatPref,
+            resolutionPreference: overrideRes ?? resPref,
+            getPreviewCanvas: () => livePreviewCanvasRef.current,
+          }
+        );
+        if (controller.signal.aborted) return;
+        name1x1 = `quiz-square-1x1-${ts}.${res1x1.extension || 'webm'}`;
+        if (isAndroidNativeApp()) {
+          await saveOrDownloadBlob(res1x1.blob, name1x1, res1x1.mimeType);
+        }
+      }
+
       setResult(res9x16);
       setVideoUrl(URL.createObjectURL(res9x16.blob));
       setExportedFileName(name9x16);
       setSecondResult(res16x9);
       setSecondVideoUrl(URL.createObjectURL(res16x9.blob));
       setSecondFileName(name16x9);
-      setBatchDoneCount(2);
+      if (res1x1) {
+        setThirdResult(res1x1);
+        setThirdVideoUrl(URL.createObjectURL(res1x1.blob));
+        setThirdFileName(name1x1);
+      }
+      setBatchDoneCount(res1x1 ? 3 : 2);
       setStatus('done');
       triggerHaptic('success');
-      setSaveNotice('تم تجهيز النسختين (9:16 للشورتس + 16:9 لليوتيوب الأفقي) بنجاح! يمكنك تنزيل كل منهما بالأسفل.');
+      setSaveNotice(
+        res1x1
+          ? 'تم تجهيز النسخ الثلاث (9:16 + 16:9 + 1:1) بنجاح! يمكنك تنزيل كل نسخة بالأسفل.'
+          : 'تم تجهيز النسختين (9:16 للشورتس + 16:9 لليوتيوب الأفقي) بنجاح! يمكنك تنزيل كل منهما بالأسفل.'
+      );
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
       triggerHaptic('error');
-      setErrorMsg(err instanceof Error ? err.message : 'فشل التصدير المزدوج');
+      setErrorMsg(err instanceof Error ? err.message : 'فشل التصدير المتعدد');
       setStatus('error');
     }
   };
@@ -543,11 +600,19 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
         if (prev) URL.revokeObjectURL(prev);
         return null;
       });
+      setThirdVideoUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
       setScopeMode('full');
       setSelectedSlideIdx(0);
       setStatus('idle');
       setResult(null);
+      setSecondResult(null);
+      setThirdResult(null);
       setExportedFileName('');
+      setSecondFileName('');
+      setThirdFileName('');
       setSecondResult(null);
       setSecondFileName('');
       setBatchDoneCount(0);
@@ -613,6 +678,23 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
     } else if (res.error) {
       triggerHaptic('error');
       setSaveNotice(`تعذر حفظ النسخة الأفقية: ${res.error}`);
+    }
+  };
+
+  const handleDownloadThird = async () => {
+    if (!thirdResult || isSaving) return;
+    triggerHaptic('medium');
+    setIsSaving(true);
+    setSaveNotice('');
+    const tName = thirdFileName || `quiz-square-1x1-${Date.now()}.${thirdResult.extension || 'webm'}`;
+    const res = await saveOrDownloadBlob(thirdResult.blob, tName, thirdResult.mimeType);
+    setIsSaving(false);
+    if (res.ok) {
+      triggerHaptic('success');
+      setSaveNotice('تم بدء تنزيل النسخة المربعة (1:1) بنجاح.');
+    } else if (res.error) {
+      triggerHaptic('error');
+      setSaveNotice(`تعذر حفظ النسخة المربعة: ${res.error}`);
     }
   };
 
@@ -1117,13 +1199,13 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
             <button
               type="button"
               onClick={() => handleSwitchScope('dualRatio')}
-              className={`flex-1 min-w-[110px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+              className={`flex-1 min-w-[115px] py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
                 scopeMode === 'dualRatio'
                   ? 'bg-[#00B050] text-white'
                   : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
               }`}
             >
-              9:16 + 16:9 معاً 🎬
+              تصدير ثلاثي الأبعاد 🎬
             </button>
             {project.slides.length > 1 && (
               <>
@@ -1158,17 +1240,29 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
               <div className="flex items-start gap-2 text-xs text-[var(--ptxt)] leading-relaxed">
                 <Layers className="w-4 h-4 text-[#00B050] shrink-0 mt-0.5" />
                 <span>
-                  تصدير مزدوج بضغطة واحدة: يُنتج نسخة عمودية <strong>9:16 للشورتس والريلز</strong> ثم
-                  نسخة أفقية <strong>16:9 لفيديوهات يوتيوب العادية</strong> بنفس الأسئلة والأصوات والهوية.
+                  تصدير متعدد الأبعاد بضغطة واحدة مع إعادة ضبط التخطيط تلقائياً: يُنتج{' '}
+                  <strong>9:16 للشورتس</strong> و<strong>16:9 ليوتيوب الأفقي</strong>
+                  {includeSquareTrio ? <> و<strong>1:1 مربع لإنستغرام</strong></> : null} بنفس الأسئلة والأصوات.
                 </span>
               </div>
+              <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] cursor-pointer text-[11px] font-bold text-[var(--ptxt)]">
+                <input
+                  type="checkbox"
+                  checked={includeSquareTrio}
+                  onChange={(e) => setIncludeSquareTrio(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[#00B050] rounded cursor-pointer shrink-0"
+                />
+                <span>تضمين نسخة مربعة 1:1 (لإنستغرام ومنصة X — إجمالي 3 فيديوهات)</span>
+              </label>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => void startDualAspectExport()}
                   className="flex-1 py-2.5 px-3 rounded-xl bg-[#00B050] hover:bg-[#00c85b] text-white text-xs font-bold cursor-pointer"
                 >
-                  بدء التصدير المزدوج (9:16 + 16:9)
+                  {includeSquareTrio
+                    ? 'بدء التصدير الثلاثي (9:16 + 16:9 + 1:1)'
+                    : 'بدء التصدير المزدوج (9:16 + 16:9)'}
                 </button>
                 <button
                   type="button"
@@ -1271,7 +1365,9 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                 <CheckCircle2 className="w-5 h-5" />
                 <span>
                   {scopeMode === 'dualRatio'
-                    ? 'تم تجهيز النسختين (9:16 + 16:9) بنجاح'
+                    ? thirdResult
+                      ? 'تم تجهيز النسخ الثلاث (9:16 + 16:9 + 1:1) بنجاح'
+                      : 'تم تجهيز النسختين (9:16 + 16:9) بنجاح'
                     : scopeMode === 'splitBatch'
                       ? `تم تجهيز وتنزيل ${batchDoneCount} فيديو بنجاح`
                       : 'تم تجهيز الفيديو بنجاح مع الأصوات'}
@@ -1293,6 +1389,14 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                     className="h-[240px] w-auto object-contain border-r border-white/10"
                   />
                 )}
+                {thirdVideoUrl && (
+                  <video
+                    src={thirdVideoUrl}
+                    controls
+                    playsInline
+                    className="h-[240px] w-auto object-contain border-r border-white/10"
+                  />
+                )}
               </div>
 
               <div className="flex items-center justify-between text-xs text-[var(--pmuted)]">
@@ -1300,6 +1404,7 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                 <span className="font-mono-nums">
                   الحجم: {(result.blob.size / (1024 * 1024)).toFixed(2)} MB
                   {secondResult ? ` · 16:9: ${(secondResult.blob.size / (1024 * 1024)).toFixed(2)} MB` : ''}
+                  {thirdResult ? ` · 1:1: ${(thirdResult.blob.size / (1024 * 1024)).toFixed(2)} MB` : ''}
                 </span>
               </div>
 
@@ -1342,6 +1447,17 @@ export const ExportVideoModal: React.FC<ExportVideoModalProps> = ({
                   >
                     <Download className="w-4 h-4" />
                     <span>تنزيل نسخة يوتيوب (16:9)</span>
+                  </button>
+                )}
+                {thirdResult && (
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => void handleDownloadThird()}
+                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[var(--panel)] border border-[var(--gold)] text-[var(--gold)] hover:bg-[var(--gold)]/10 disabled:opacity-60 text-xs sm:text-sm font-bold transition-colors cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>تنزيل النسخة المربعة (1:1)</span>
                   </button>
                 )}
                 <button

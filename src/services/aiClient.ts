@@ -25,6 +25,12 @@ import {
   TranslatedVideoProjectPayload,
   TranslationLanguageCode,
 } from '../utils/videoRetention';
+import {
+  AiStudioDirectorPlan,
+  DirectorAspectRatioPref,
+  DirectorTogglePref,
+  normalizeDirectorPlan,
+} from '../utils/studioDirectorBuilder';
 
 export type AiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 export type AiVoiceMode = 'questionOnly' | 'questionAndAnswer' | 'full';
@@ -2209,8 +2215,8 @@ export async function generateAiQuizSlides(
   const categoryMeta = getCategoryMeta(category);
   const safeTotal =
     contentType === 'escalating3'
-      ? Math.max(3, Math.min(30, Math.round(Number(count) || 3)))
-      : Math.max(1, Math.min(30, Math.round(Number(count) || 3)));
+      ? Math.max(3, Math.min(60, Math.round(Number(count) || 3)))
+      : Math.max(1, Math.min(60, Math.round(Number(count) || 3)));
   const maxPerBatch = contentType === 'escalating3' ? 9 : 10;
 
   const collected: QuestionSlide[] = [];
@@ -3856,3 +3862,190 @@ export async function alignReminderAudioWords(params: {
   }
   return data.timings;
 }
+
+export interface ComposeStudioBriefParams {
+  brief: string;
+  attachedText?: string;
+  aspectRatioPref?: DirectorAspectRatioPref;
+  imagePref?: DirectorTogglePref;
+  revealImagePref?: DirectorTogglePref;
+  voicePref?: DirectorTogglePref;
+  avoidQuestions?: string[];
+}
+
+/**
+ * AI Studio Director: turns any free-form creative prompt and/or attached raw questions
+ * into a complete Studio blueprint (aspect ratio, theme preset, hook, mixed slides,
+ * reveal proof prompts, voice choice, timing profile, and mid-roll config).
+ */
+export async function composeStudioFromBrief(
+  params: ComposeStudioBriefParams
+): Promise<{ plan: AiStudioDirectorPlan; provider?: string; model?: string }> {
+  const cleanBrief = (params.brief || '').trim();
+  const cleanAttached = (params.attachedText || '').trim().slice(0, 18000);
+  if (!cleanBrief && !cleanAttached) {
+    throw new AiApiError('يرجى كتابة طلبك للمخرج الذكي أو إرفاق نص/أسئلة للتحويل.', 400);
+  }
+
+  const savedProjects = await getAllSavedProjectQuestions().catch(() => []);
+  const avoidList = Array.from(
+    new Set([
+      ...(params.avoidQuestions ?? []),
+      ...getRecentAiQuestions(),
+      ...savedProjects.map((p) => p.question),
+    ])
+  ).slice(-60);
+
+  if (hasAnyEmbeddedTextAiKeys() && !BUILD_API_BASE) {
+    try {
+      const { GoogleGenAI, ThinkingLevel, Type } = await import('@google/genai');
+      const sys = `أنت "المخرج الذكي الشامل" في استوديو إنتاج فيديوهات مسابقات وألغاز عربية احترافية (9:16 و 16:9 و 1:1).
+تقوم بتحويل طلب المستخدم (وأي أسئلة مرفقة) إلى خطة مشروع متكاملة بصيغة JSON.
+الأنواع المتاحة للشرائح (slideType): clues, multiple, multiple3, trueFalse, oddOneOut, wordCipher, memoryFlash, emojiPuzzle, connectionLink, versus, wouldYouRather, stroopTest, storyScene, quoteCard, dialogue, stickmanScene.
+الثيمات المتاحة (presetId): marathonGrandArena, neonCyber, goldenQuizShow, luxuryGold, natureEmerald, emerald, islamicAndalusian, documentaryNoir, podcastStudio, atlasGeography, futureObservatory, mysteryVault, ancientHistory, cosmicSpace, modernStudio, channelMath, ramadanLantern, crimsonArena, quizProSignature, darkCinematic.
+الأصوات (preferredAiVoice): Kore, Puck, Charon, Fenrir, Zephyr.
+- للـ clues: options=[تلميح1, تلميح2, تلميح3, الحل], correctIndex=3, explanationText=كشف اللغز.
+- للـ oddOneOut: options=[الرمز المتكرر, الرمز المختلف, تلميح, ''], correctIndex=1.
+- للـ wordCipher: options=[الكلمة السرية, التلميح, 'N حروف', ''], correctIndex=0, cipherVisualMode='opticalGrid'.
+- إذا طلب صور أو كشف لغز بالصور: shouldGenerateImages=true / shouldGenerateRevealImages=true مع visualPromptHint و revealVisualHint.`;
+
+      const prompt = `طلب المستخدم:
+"${cleanBrief || 'صمّم وحوّل الأسئلة المرفقة إلى فيديو مسابقات احترافي مع كشف اللغز.'}"
+
+${cleanAttached ? `النص / الأسئلة المرفقة:\n${cleanAttached}\n` : ''}
+التفضيلات:
+- نسبة الأبعاد: ${params.aspectRatioPref || 'auto'}
+- صور الأسئلة: ${params.imagePref || 'auto'}
+- صور كشف اللغز: ${params.revealImagePref || 'auto'}
+- الصوت: ${params.voicePref || 'auto'}
+${avoidList.length > 0 ? `تجنب تكرار: ${avoidList.slice(0, 20).join(' | ')}` : ''}`;
+
+      let rawParsed: Record<string, unknown> = {};
+      if (EMBEDDED_CLIENT_GEMINI_KEYS.length > 0) {
+        const res = await runApkGeminiWithRotation(async (apiKey) => {
+          const ai = new GoogleGenAI({ apiKey });
+          return ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction: sys,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  projectTitle: { type: Type.STRING },
+                  directorSummary: { type: Type.STRING },
+                  aspectRatio: { type: Type.STRING },
+                  presetId: { type: Type.STRING },
+                  wideLayoutMode: { type: Type.STRING },
+                  preferredAiVoice: { type: Type.STRING },
+                  timingProfile: { type: Type.STRING },
+                  introHookText: { type: Type.STRING },
+                  introBumperSubtitle: { type: Type.STRING },
+                  endCardText: { type: Type.STRING },
+                  endCtaStyle: { type: Type.STRING },
+                  insertMidRollEvery: { type: Type.INTEGER },
+                  shouldGenerateImages: { type: Type.BOOLEAN },
+                  shouldGenerateRevealImages: { type: Type.BOOLEAN },
+                  shouldGenerateVoice: { type: Type.BOOLEAN },
+                  slides: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        slideType: { type: Type.STRING },
+                        category: { type: Type.STRING },
+                        difficulty: { type: Type.STRING },
+                        badgeText: { type: Type.STRING },
+                        question: { type: Type.STRING },
+                        options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        correctIndex: { type: Type.INTEGER },
+                        explanationText: { type: Type.STRING },
+                        cipherVisualMode: { type: Type.STRING },
+                        engagementCtaText: { type: Type.STRING },
+                        commentBaitCliffhanger: { type: Type.BOOLEAN },
+                        visualPromptHint: { type: Type.STRING },
+                        revealVisualHint: { type: Type.STRING },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          });
+        });
+        rawParsed = (extractClientJsonPayload(res.text ?? '{}') ?? {}) as Record<string, unknown>;
+      } else {
+        rawParsed = ((await runApkExternalJsonFallback(sys, prompt)) ?? {}) as Record<string, unknown>;
+      }
+
+      const plan = normalizeDirectorPlan(
+        {
+          ...rawParsed,
+          ...(params.aspectRatioPref && params.aspectRatioPref !== 'auto'
+            ? { aspectRatio: params.aspectRatioPref }
+            : {}),
+          ...(params.imagePref === 'always'
+            ? { shouldGenerateImages: true }
+            : params.imagePref === 'none'
+              ? { shouldGenerateImages: false }
+              : {}),
+          ...(params.revealImagePref === 'always'
+            ? { shouldGenerateRevealImages: true }
+            : params.revealImagePref === 'none'
+              ? { shouldGenerateRevealImages: false }
+              : {}),
+          ...(params.voicePref === 'always'
+            ? { shouldGenerateVoice: true }
+            : params.voicePref === 'none'
+              ? { shouldGenerateVoice: false }
+              : {}),
+        },
+        cleanBrief
+      );
+      if (plan.slides.length === 0) {
+        throw new AiApiError('لم يتمكن المخرج الذكي من بناء شرائح صالحة، حاول توضيح طلبك أكثر.', 502);
+      }
+      recordRecentAiQuestions(plan.slides.map((s) => s.question));
+      return { plan, provider: 'apk-direct', model: 'gemini-3.1-flash-lite' };
+    } catch (err) {
+      if (err instanceof AiApiError) throw err;
+      throw formatGeminiClientError(err);
+    }
+  }
+
+  const res = await fetchAi('/api/ai/compose-studio-brief', {
+    brief: cleanBrief,
+    attachedText: cleanAttached || undefined,
+    aspectRatioPref: params.aspectRatioPref ?? 'auto',
+    imagePref: params.imagePref ?? 'auto',
+    revealImagePref: params.revealImagePref ?? 'auto',
+    voicePref: params.voicePref ?? 'auto',
+    avoidQuestions: avoidList,
+  });
+
+  const data = await parseJsonSafe<{
+    plan?: Record<string, unknown>;
+    provider?: string;
+    model?: string;
+    error?: string;
+    quotaExhausted?: boolean;
+  }>(res);
+
+  if (!res.ok || !data.plan) {
+    throw new AiApiError(
+      data.error || 'تعذر تنفيذ خطة المخرج الذكي من الخادم.',
+      res.status,
+      Boolean(data.quotaExhausted)
+    );
+  }
+
+  const plan = normalizeDirectorPlan(data.plan, cleanBrief);
+  if (plan.slides.length === 0) {
+    throw new AiApiError('لم يتمكن المخرج الذكي من بناء شرائح صالحة.', 502);
+  }
+  recordRecentAiQuestions(plan.slides.map((s) => s.question));
+  return { plan, provider: data.provider, model: data.model };
+}
+

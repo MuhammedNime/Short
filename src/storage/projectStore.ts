@@ -28,6 +28,7 @@ const STORE_NAME = 'projects';
 const ACTIVE_PROJECT_KEY = 'quizpro_active_project_v1';
 const LIBRARY_INDEX_KEY = 'quizpro_projects_library_index_v1';
 const ACTIVE_PROJECT_ID_KEY = 'quizpro_active_project_id_v1';
+const ACTIVE_PROJECT_BY_WORKSPACE_KEY = 'quizpro_active_project_by_workspace_v1';
 const PROJECT_ITEM_PREFIX = 'project_item_';
 const PROJECT_SLIDE_PREFIX = 'project_slide_';
 const AI_MEDIA_PREFIX = 'ai_presenter_blob_';
@@ -398,6 +399,13 @@ export async function offloadProjectMediaBlobs(project: QuizProject): Promise<Qu
       dataUrl: (await offloadDataUrl(tpl.endCardAudio.dataUrl)) || tpl.endCardAudio.dataUrl,
     };
   }
+  if (tpl.midEngagementAudio?.dataUrl) {
+    tpl.midEngagementAudio = {
+      ...tpl.midEngagementAudio,
+      dataUrl:
+        (await offloadDataUrl(tpl.midEngagementAudio.dataUrl)) || tpl.midEngagementAudio.dataUrl,
+    };
+  }
   if (tpl.aiPresenter?.customBgDataUrl) {
     tpl.aiPresenter = {
       ...tpl.aiPresenter,
@@ -427,6 +435,9 @@ export async function offloadProjectMediaBlobs(project: QuizProject): Promise<Qu
       const next = { ...s };
       if (next.imageDataUrl) {
         next.imageDataUrl = await offloadDataUrl(next.imageDataUrl);
+      }
+      if (next.revealImageDataUrl) {
+        next.revealImageDataUrl = await offloadDataUrl(next.revealImageDataUrl);
       }
       if (next.slideBgDataUrl) {
         next.slideBgDataUrl = await offloadDataUrl(next.slideBgDataUrl);
@@ -471,6 +482,12 @@ export async function offloadProjectMediaBlobs(project: QuizProject): Promise<Qu
             dataUrl: (await offloadDataUrl(vo.explanation.dataUrl)) || vo.explanation.dataUrl,
           };
         }
+        if (vo.engagement?.dataUrl) {
+          vo.engagement = {
+            ...vo.engagement,
+            dataUrl: (await offloadDataUrl(vo.engagement.dataUrl)) || vo.engagement.dataUrl,
+          };
+        }
         next.voiceover = vo;
       }
       return next;
@@ -498,6 +515,12 @@ export async function hydrateProjectMedia(project: QuizProject): Promise<QuizPro
   if (tpl.endCardAudio?.dataUrl) {
     const resolved = await hydrateDataUrl(tpl.endCardAudio.dataUrl, cache);
     tpl.endCardAudio = resolved ? { ...tpl.endCardAudio, dataUrl: resolved } : undefined;
+  }
+  if (tpl.midEngagementAudio?.dataUrl) {
+    const resolved = await hydrateDataUrl(tpl.midEngagementAudio.dataUrl, cache);
+    tpl.midEngagementAudio = resolved
+      ? { ...tpl.midEngagementAudio, dataUrl: resolved }
+      : undefined;
   }
   if (tpl.aiPresenter?.customBgDataUrl) {
     tpl.aiPresenter = {
@@ -528,6 +551,9 @@ export async function hydrateProjectMedia(project: QuizProject): Promise<QuizPro
       const next = { ...s };
       if (next.imageDataUrl) {
         next.imageDataUrl = await hydrateDataUrl(next.imageDataUrl, cache);
+      }
+      if (next.revealImageDataUrl) {
+        next.revealImageDataUrl = await hydrateDataUrl(next.revealImageDataUrl, cache);
       }
       if (next.slideBgDataUrl) {
         next.slideBgDataUrl = await hydrateDataUrl(next.slideBgDataUrl, cache);
@@ -565,6 +591,10 @@ export async function hydrateProjectMedia(project: QuizProject): Promise<QuizPro
         if (vo.explanation?.dataUrl) {
           const resolved = await hydrateDataUrl(vo.explanation.dataUrl, cache);
           vo.explanation = resolved ? { ...vo.explanation, dataUrl: resolved } : undefined;
+        }
+        if (vo.engagement?.dataUrl) {
+          const resolved = await hydrateDataUrl(vo.engagement.dataUrl, cache);
+          vo.engagement = resolved ? { ...vo.engagement, dataUrl: resolved } : undefined;
         }
         next.voiceover = vo;
       }
@@ -907,6 +937,10 @@ function sanitizeSlide(raw: Partial<QuestionSlide> | null | undefined, idx: numb
     question: typeof raw?.question === 'string' ? raw.question : 'اكتب نص السؤال هنا',
     imageDataUrl: typeof raw?.imageDataUrl === 'string' ? raw.imageDataUrl : undefined,
     imageName: typeof raw?.imageName === 'string' ? raw.imageName : undefined,
+    revealImageDataUrl:
+      typeof raw?.revealImageDataUrl === 'string' ? raw.revealImageDataUrl : undefined,
+    revealImageName:
+      typeof raw?.revealImageName === 'string' ? raw.revealImageName : undefined,
     imageChallengeMode,
     imageBlurStrength,
     imagePlacement,
@@ -989,6 +1023,37 @@ function sanitizeSlide(raw: Partial<QuestionSlide> | null | undefined, idx: numb
         : undefined,
     voiceover: raw?.voiceover,
     presenterCues: Array.isArray(raw?.presenterCues) ? raw.presenterCues : undefined,
+    engagementCtaText:
+      typeof raw?.engagementCtaText === 'string' && raw.engagementCtaText.trim()
+        ? raw.engagementCtaText
+        : undefined,
+    engagementCtaDuration: Number.isFinite(Number(raw?.engagementCtaDuration))
+      ? Math.max(1.2, Math.min(12, Number(raw?.engagementCtaDuration)))
+      : undefined,
+    spotDiffTarget:
+      raw?.spotDiffTarget &&
+      Number.isFinite(Number(raw.spotDiffTarget.xPct)) &&
+      Number.isFinite(Number(raw.spotDiffTarget.yPct))
+        ? {
+            xPct: Math.max(4, Math.min(96, Number(raw.spotDiffTarget.xPct))),
+            yPct: Math.max(4, Math.min(96, Number(raw.spotDiffTarget.yPct))),
+            radiusPct: Number.isFinite(Number(raw.spotDiffTarget.radiusPct))
+              ? Math.max(4, Math.min(28, Number(raw.spotDiffTarget.radiusPct)))
+              : undefined,
+            label:
+              typeof raw.spotDiffTarget.label === 'string'
+                ? raw.spotDiffTarget.label
+                : undefined,
+          }
+        : undefined,
+    cipherVisualMode:
+      raw?.cipherVisualMode === 'opticalGrid' || raw?.cipherVisualMode === 'tiles'
+        ? raw.cipherVisualMode
+        : undefined,
+    secondaryQuestion:
+      typeof raw?.secondaryQuestion === 'string' ? raw.secondaryQuestion : undefined,
+    secondaryExplanation:
+      typeof raw?.secondaryExplanation === 'string' ? raw.secondaryExplanation : undefined,
   };
 }
 
@@ -1108,6 +1173,14 @@ export function normalizeLoadedProject(
     borderStyle: mergedTemplate.borderStyle || 'solid',
     freeLayoutMode: Boolean(mergedTemplate.freeLayoutMode),
     themeApplyMode: mergedTemplate.themeApplyMode === 'full' ? 'full' : 'bgOnly',
+    hiddenLayers:
+      mergedTemplate.hiddenLayers && typeof mergedTemplate.hiddenLayers === 'object'
+        ? { ...mergedTemplate.hiddenLayers }
+        : undefined,
+    lockedLayers:
+      mergedTemplate.lockedLayers && typeof mergedTemplate.lockedLayers === 'object'
+        ? { ...mergedTemplate.lockedLayers }
+        : undefined,
     badgeX: sanitizeNumber(mergedTemplate.badgeX, DEFAULT_TEMPLATE.badgeX ?? 50),
     badgeBorderRadius: sanitizeNumber(mergedTemplate.badgeBorderRadius, DEFAULT_TEMPLATE.badgeBorderRadius ?? 33),
     questionX: sanitizeNumber(mergedTemplate.questionX, DEFAULT_TEMPLATE.questionX ?? 50),
@@ -1383,6 +1456,19 @@ export function normalizeLoadedProject(
       typeof mergedTemplate.midRollPromptText === 'string' && mergedTemplate.midRollPromptText.trim()
         ? mergedTemplate.midRollPromptText
         : undefined,
+    midEngagementEveryN:
+      Number.isFinite(Number(mergedTemplate.midEngagementEveryN)) &&
+      Number(mergedTemplate.midEngagementEveryN) >= 1
+        ? Math.max(1, Math.min(15, Math.round(Number(mergedTemplate.midEngagementEveryN))))
+        : 0,
+    midEngagementText:
+      typeof mergedTemplate.midEngagementText === 'string' &&
+      mergedTemplate.midEngagementText.trim()
+        ? mergedTemplate.midEngagementText
+        : DEFAULT_TEMPLATE.midEngagementText,
+    midEngagementAudio: mergedTemplate.midEngagementAudio?.dataUrl
+      ? mergedTemplate.midEngagementAudio
+      : undefined,
     showEndQrCode: Boolean(mergedTemplate.showEndQrCode),
     endQrUrl:
       typeof mergedTemplate.endQrUrl === 'string' ? mergedTemplate.endQrUrl.trim() : '',
@@ -1568,12 +1654,18 @@ export function normalizeLoadedProject(
     template: mergedTemplate,
   });
 
+  const resolvedPrimaryGameType =
+    inferredWorkspace === 'viralTrends'
+      ? result.primaryGameType || sanitizedSlides[0]?.slideType
+      : undefined;
+
   return {
     ...base,
     ...result,
     id: typeof result.id === 'string' && result.id ? result.id : base.id,
     name: typeof result.name === 'string' && result.name ? result.name : base.name,
     workspaceType: inferredWorkspace,
+    primaryGameType: resolvedPrimaryGameType,
     schemaVersion: CURRENT_SCHEMA_VERSION,
     preferredAiVoice: result.preferredAiVoice ?? 'Kore',
     slides: sanitizedSlides,
@@ -1648,11 +1740,12 @@ export function normalizeLoadedProject(
 }
 
 function toSummary(project: QuizProject): ProjectSummary {
+  const wsType = inferProjectWorkspaceType(project);
   return {
     id: project.id,
     name: project.name || 'مشروع بدون اسم',
-    workspaceType: inferProjectWorkspaceType(project),
-    primarySlideType: project.slides?.[0]?.slideType,
+    workspaceType: wsType,
+    primarySlideType: project.primaryGameType ?? project.slides?.[0]?.slideType,
     slideCount: project.slides.length,
     aspectRatio:
       project.template.aspectRatio === '16:9'
@@ -1662,6 +1755,47 @@ function toSummary(project: QuizProject): ProjectSummary {
           : '9:16',
     updatedAt: project.updatedAt || Date.now(),
   };
+}
+
+function getWorkspacePointerKey(wsType: ProjectWorkspaceType, gameType?: SlideType): string {
+  return wsType === 'viralTrends' && gameType ? `${wsType}:${gameType}` : wsType;
+}
+
+async function recordWorkspaceActiveProjectPointer(project: QuizProject): Promise<void> {
+  try {
+    const wsType = inferProjectWorkspaceType(project);
+    const existingMap =
+      (await idbGet<Record<string, string>>(ACTIVE_PROJECT_BY_WORKSPACE_KEY)) ?? {};
+    const nextMap: Record<string, string> = {
+      ...existingMap,
+      [wsType]: project.id,
+    };
+    const gameType = project.primaryGameType ?? project.slides?.[0]?.slideType;
+    if (wsType === 'viralTrends' && gameType) {
+      nextMap[getWorkspacePointerKey(wsType, gameType)] = project.id;
+    }
+    await idbSet(ACTIVE_PROJECT_BY_WORKSPACE_KEY, nextMap);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function getLastActiveProjectIdForWorkspace(
+  workspaceType: ProjectWorkspaceType,
+  gameSlideType?: SlideType
+): Promise<string | null> {
+  try {
+    const map = await idbGet<Record<string, string>>(ACTIVE_PROJECT_BY_WORKSPACE_KEY);
+    if (!map) return null;
+    if (workspaceType === 'viralTrends' && gameSlideType) {
+      const exactGameKey = getWorkspacePointerKey(workspaceType, gameSlideType);
+      if (map[exactGameKey]) return map[exactGameKey];
+      return null;
+    }
+    return map[workspaceType] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function slideRecordKey(projectId: string, slideId: string): string {
@@ -1736,7 +1870,8 @@ async function rebuildProjectSummariesFromIdb(): Promise<ProjectSummary[]> {
           id: proj.id,
           name: proj.name || 'مشروع بدون اسم',
           workspaceType: inferProjectWorkspaceType(proj),
-          primarySlideType: Array.isArray(proj.slides) ? proj.slides[0]?.slideType : undefined,
+          primarySlideType:
+            proj.primaryGameType ?? (Array.isArray(proj.slides) ? proj.slides[0]?.slideType : undefined),
           slideCount: Array.isArray(proj.slides) ? proj.slides.length : 0,
           aspectRatio:
             proj.template?.aspectRatio === '16:9'
@@ -1775,6 +1910,19 @@ export async function listProjectsFromStore(): Promise<ProjectSummary[]> {
   });
 }
 
+export async function loadProjectByIdReadOnly(projectId: string): Promise<QuizProject | null> {
+  return enqueueStoreOp(async () => {
+    try {
+      const raw = await readIsolatedProjectRecord(projectId);
+      if (!raw) return null;
+      const hydrated = await hydrateProjectMedia(normalizeLoadedProject(raw));
+      return deepCloneProject(hydrated);
+    } catch {
+      return null;
+    }
+  });
+}
+
 export async function loadProjectById(projectId: string): Promise<QuizProject | null> {
   return enqueueStoreOp(async () => {
     try {
@@ -1782,6 +1930,7 @@ export async function loadProjectById(projectId: string): Promise<QuizProject | 
       if (!raw) return null;
       const hydrated = await hydrateProjectMedia(normalizeLoadedProject(raw));
       await idbSet(ACTIVE_PROJECT_ID_KEY, hydrated.id);
+      await recordWorkspaceActiveProjectPointer(hydrated);
       const compact = await offloadProjectMediaBlobs(hydrated);
       await idbSet(ACTIVE_PROJECT_KEY, compact);
       return deepCloneProject(hydrated);
@@ -1862,6 +2011,7 @@ export async function saveProjectToStore(
       await writeIsolatedProjectRecord(compact);
       if (setAsActive) {
         await idbSet(ACTIVE_PROJECT_ID_KEY, compact.id);
+        await recordWorkspaceActiveProjectPointer(compact);
         await idbSet(ACTIVE_PROJECT_KEY, compact);
       }
 

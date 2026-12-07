@@ -416,3 +416,126 @@ export function generateYouTubeChaptersFromProject(project: QuizProject): {
   };
 }
 
+export interface AutoShortsSliceOptions {
+  slidesPerShort?: number; // 1..4 riddles per Short (default 3 for escalating formula)
+  cliffhangerLastQuestion?: boolean;
+  injectEscalationCtas?: boolean;
+}
+
+/**
+ * Slices a Long-Form (16:9) project into standalone Vertical (9:16) Shorts packages,
+ * automatically stripping auto mid-roll dividers, converting template layout to 9:16,
+ * and applying progressive engagement CTAs + viral hooks.
+ */
+export function sliceLongformIntoShorts(
+  source: QuizProject,
+  options?: AutoShortsSliceOptions
+): QuizProject[] {
+  const cleanSlides = removeAutoMidRollSlides(getActiveExportSlides(source.slides));
+  if (cleanSlides.length === 0) {
+    throw new Error('لا توجد شرائح صالحة لتحويلها إلى شورتس.');
+  }
+
+  const groupSize = Math.max(1, Math.min(4, Math.round(options?.slidesPerShort ?? 3)));
+  const addEscalation = options?.injectEscalationCtas ?? true;
+  const addCliff = options?.cliffhangerLastQuestion ?? false;
+
+  const shortsList: QuizProject[] = [];
+  const totalShorts = Math.ceil(cleanSlides.length / groupSize);
+
+  const adaptTemplate = (tpl: QuizProject['template']): QuizProject['template'] => ({
+    ...tpl,
+    aspectRatio: '9:16',
+    wideLayoutMode: 'centered',
+    badgeY: Math.min(18, Math.max(10, tpl.badgeY ?? 12)),
+    questionY: 27,
+    questionWidth: Math.max(82, Math.min(94, tpl.questionWidth || 88)),
+    questionFontSize: Math.min(54, Math.max(40, tpl.questionFontSize || 46)),
+    optionsStartY: 48,
+    optionsWidth: Math.max(84, Math.min(94, tpl.optionsWidth || 90)),
+    optionHeight: Math.min(126, Math.max(92, tpl.optionHeight || 104)),
+    optionFontSize: Math.min(40, Math.max(30, tpl.optionFontSize || 34)),
+    timerY: 41,
+    dynamicCaptionY: 85,
+    showDynamicCaptions: true,
+    showVideoProgressBar: true,
+    showEndCard: true,
+  });
+
+  for (let sIdx = 0; sIdx < totalShorts; sIdx++) {
+    const start = sIdx * groupSize;
+    const chunk = cleanSlides.slice(start, start + groupSize);
+    if (chunk.length === 0) continue;
+
+    const shortNum = sIdx + 1;
+    const isFinalChunk = shortNum === totalShorts;
+    const mappedSlides: QuestionSlide[] = chunk.map((sl, idx) => {
+      const isLast = idx === chunk.length - 1;
+      let nextBadge = (sl.badgeText || '').trim();
+      let autoCta = sl.engagementCtaText;
+
+      if (groupSize >= 3) {
+        if (idx === 0) {
+          nextBadge = nextBadge || `🟢 سهل · لغز 1`;
+          if (addEscalation && !autoCta) autoCta = 'حلّيته بسرعة؟ 👍 اضغط لايك!';
+        } else if (idx === 1) {
+          nextBadge = nextBadge || `🟡 متوسط · لغز 2`;
+          if (addEscalation && !autoCta) autoCta = 'ممتاز! اشترك للمستوى الأخير 🔔';
+        } else if (isLast) {
+          nextBadge = nextBadge || `🔴 عبقري · لغز ${idx + 1}`;
+          if (addEscalation && !autoCta) autoCta = 'كم جبت من 3؟ اكتب بالتعليقات 👇💬';
+        }
+      } else if (addEscalation && !autoCta && isLast) {
+        autoCta = 'اكتب إجابتك بالتعليقات واشترك للمزيد! 🔔💬';
+      }
+
+      return {
+        ...sl,
+        id: createUniqueId(`short${shortNum}-s${idx + 1}`),
+        badgeText: nextBadge || `لغز ${idx + 1}`,
+        options: [...sl.options] as [string, string, string, string],
+        engagementCtaText: autoCta,
+        commentBaitCliffhanger:
+          addCliff && isLast && !isNarrativeSlideType(sl.slideType)
+            ? true
+            : Boolean(sl.commentBaitCliffhanger),
+      };
+    });
+
+    const cloned = deepCloneProject(source, {
+      newId: createUniqueId(`short-${shortNum}`),
+      newName: `${source.name} — شورتس #${shortNum}`,
+      freshSlideIds: false,
+    });
+
+    shortsList.push({
+      ...cloned,
+      slides: mappedSlides,
+      template: {
+        ...adaptTemplate(cloned.template),
+        showIntroHook: true,
+        introHookStyle: 'instantViral',
+        introHookText:
+          groupSize >= 3
+            ? `تحدي ${shortNum} من ${totalShorts} 🔥 هل تجتاز اللغز الأخير؟`
+            : `لغز سريع #${shortNum} ⚡ اختبر ذكاءك في ثوانٍ!`,
+        introHookDuration: 1.4,
+        endCardText: isFinalChunk
+          ? 'انتهت السلسلة! كم لغزاً حلّيت؟ 🏆'
+          : `شاهد الشورتس #${shortNum + 1} الآن للمزيد! ⏭️`,
+        endCommentPollText: 'كم من التحدي حلّيت صح؟ اكتب بالتعليقات 👇',
+      },
+      timing: {
+        ...cloned.timing,
+        thinkingDuration: Math.min(6, Math.max(4, cloned.timing.thinkingDuration || 5)),
+        revealHoldDuration: Math.min(2.8, Math.max(2.0, cloned.timing.revealHoldDuration || 2.4)),
+        suspenseDuration: Math.min(1.0, cloned.timing.suspenseDuration || 0.9),
+      },
+      updatedAt: Date.now() + sIdx * 100,
+    });
+  }
+
+  return shortsList;
+}
+
+

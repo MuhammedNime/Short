@@ -452,6 +452,28 @@ export const AudioTimingPanel: React.FC<AudioTimingPanelProps> = ({
           </label>
         )}
 
+        {template && onTemplateChange && (
+          <label className="flex items-start justify-between gap-2.5 pt-2 border-t border-[#00B050]/25 cursor-pointer">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-[11px] font-bold text-[var(--ptxt)]">
+                موازنة مستوى الصوت تلقائياً بين الراوي والمقاطع (RMS Auto-Leveling 🔊)
+              </span>
+              <span className="text-[10px] text-[var(--pmuted)] leading-relaxed">
+                يوحّد علو صوتك المسجل مع أصوات الذكاء الاصطناعي ومقاطع التفاعل دون تفاوت عند التصدير
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={template.autoLevelAudio !== false}
+              onChange={(e) => {
+                triggerHaptic('selection');
+                onTemplateChange({ ...template, autoLevelAudio: e.target.checked }, true);
+              }}
+              className="mt-0.5 w-4 h-4 accent-[#00B050] rounded cursor-pointer shrink-0"
+            />
+          </label>
+        )}
+
         <div className="pt-2 border-t border-[#00B050]/25 flex flex-col gap-2">
           <div className="flex items-center justify-between text-xs text-[var(--ptxt)]">
             <span className="font-bold">سرعة صوت المعلق والأسئلة</span>

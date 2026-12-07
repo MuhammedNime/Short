@@ -5,6 +5,7 @@ import {
   Calculator,
   CheckCircle2,
   Circle,
+  Clapperboard,
   Cloud,
   Download,
   ExternalLink,
@@ -40,6 +41,11 @@ import {
   generateSlideVoiceoverSafe,
 } from '../services/aiClient';
 import { insertMidRollBreakSlides } from '../utils/compilationBuilder';
+import {
+  ESCALATING_3_PRESETS,
+  buildAlternating20MarathonPackage,
+  buildEscalating3ShortsPackage,
+} from '../utils/marathonBlueprints';
 import {
   CloudSyncMeta,
   deleteCloudBankQuestion,
@@ -85,6 +91,7 @@ import {
   SlideAudioClip,
   SlideType,
   TemplateSettings,
+  TimingSettings,
   VIRAL_GAME_OPTIONS,
   WORKSPACE_TYPES,
 } from '../types/quiz';
@@ -92,6 +99,7 @@ import { isAndroidNativeApp, saveOrDownloadBlob } from '../utils/nativeDownload'
 import { DuplicateMatchItem, findDuplicateMatches } from '../utils/duplicateDetector';
 import { DuplicateDecision, DuplicateWarningBanner } from './DuplicateWarningBanner';
 import { TtsQuotaBanner } from './TtsQuotaBanner';
+import { AiDirectorComposer } from './AiDirectorComposer';
 
 interface AiGeneratorPanelProps {
   workspaceType?: ProjectWorkspaceType;
@@ -126,7 +134,8 @@ interface AiGeneratorPanelProps {
     enableAutoSync: boolean,
     warningMessage?: string,
     themePreset?: boolean | 'math' | 'islamic' | PresetId,
-    hookTemplatePatch?: Partial<TemplateSettings>
+    hookTemplatePatch?: Partial<TemplateSettings>,
+    timingPatch?: Partial<TimingSettings>
   ) => void;
 }
 
@@ -144,6 +153,19 @@ interface LongformVideoBlueprint {
 }
 
 const LONGFORM_VIDEO_BLUEPRINTS: LongformVideoBlueprint[] = [
+  {
+    id: 'onlypuzzle-alternating-20',
+    title: 'ماراثون «لغز فقط» المتنوع (20 لغز · 9 د)',
+    subtitle: 'ألغاز بصرية + كلمات مخفية + ذاكرة + تحقيق + فواصل كل 5 ألغاز وفصول جاهزة 16:9',
+    emoji: '🧩',
+    presetId: 'marathonGrandArena',
+    contentType: 'clues',
+    category: 'general',
+    count: 20,
+    difficulty: 'متوسط',
+    topic:
+      'ماراثون 20 لغزاً متنوعاً (ملاحظة وذاكرة وكلمات مخفية وألغاز تحقيق) بأسلوب متصاعد من السهل للعبقري',
+  },
   {
     id: 'marathon-grand-20',
     title: 'الماراثون التلفزيوني (20 سؤال)',
@@ -248,7 +270,7 @@ const LONGFORM_VIDEO_BLUEPRINTS: LongformVideoBlueprint[] = [
   },
 ];
 
-type AiPanelSubTab = 'direct' | 'bank';
+type AiPanelSubTab = 'director' | 'direct' | 'bank';
 type ConsultMsg = { id: string; role: 'user' | 'assistant'; text: string };
 
 const CATEGORY_SUGGESTIONS: Record<QuizCategory, string[]> = {
@@ -624,7 +646,7 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
   const workspaceMeta = workspaceType
     ? WORKSPACE_TYPES.find((w) => w.id === workspaceType)
     : undefined;
-  const [subTab, setSubTab] = useState<AiPanelSubTab>('direct');
+  const [subTab, setSubTab] = useState<AiPanelSubTab>('director');
   const [selectedCategory, setSelectedCategory] = useState<QuizCategory>(() =>
     workspaceType === 'reminder'
       ? 'islamic'
@@ -651,6 +673,10 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
   );
   const [autoMidRollBreaks, setAutoMidRollBreaks] = useState(false);
   const [autoSceneVisuals, setAutoSceneVisuals] = useState(true);
+  const [autoAllRiddleIllustrations, setAutoAllRiddleIllustrations] = useState(false);
+  const [marathonCount, setMarathonCount] = useState<number>(20);
+  const [escalatingPresetId, setEscalatingPresetId] = useState<string>('onlyPuzzleMix');
+  const [escalatingCliffLast, setEscalatingCliffLast] = useState<boolean>(false);
   const [secondaryVoiceName, setSecondaryVoiceName] = useState<AiVoiceName>(() =>
     voiceName === 'Puck' ? 'Charon' : 'Puck'
   );
@@ -1137,6 +1163,35 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
           }
         }
         workingSlides = illustrated;
+      } else if (autoAllRiddleIllustrations) {
+        const illustrated: QuestionSlide[] = [];
+        for (let i = 0; i < workingSlides.length; i++) {
+          const sl = workingSlides[i];
+          setStatusText(
+            `🎨 جارٍ رسم صورة توضيحية ذكية للغز (${i + 1} من ${workingSlides.length})...`
+          );
+          try {
+            const correctAns =
+              sl.slideType === 'clues'
+                ? sl.options?.[3] || sl.explanationText || ''
+                : sl.options?.[sl.correctIndex] || sl.explanationText || '';
+            const res = await generateSlidePuzzleIllustration(
+              sl.question,
+              selectedCategoryMeta.label,
+              correctAns
+            );
+            illustrated.push({
+              ...sl,
+              imageDataUrl: res.dataUrl,
+              imageName: res.imageName,
+              imagePlacement: 'aboveBox',
+              imageFit: 'contain',
+            });
+          } catch {
+            illustrated.push(sl);
+          }
+        }
+        workingSlides = illustrated;
       }
 
       if (autoMidRollBreaks && workingSlides.length >= 8) {
@@ -1266,6 +1321,91 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
       setStatusText('');
       setIsGenerating(false);
     }
+  };
+
+  const handleBuildEscalating3Pack = async (insertMode: 'append' | 'replace' = 'replace') => {
+    setErrorMsg('');
+    setPendingAiReview(null);
+    setIsGenerating(true);
+    setStatusText('جارٍ تجهيز باقة الشورتس التصاعدية (3 مستويات: سهل ← متوسط ← عبقري)...');
+    try {
+      const pkg = buildEscalating3ShortsPackage({
+        presetPackId: escalatingPresetId,
+        topic: topic.trim() || undefined,
+        cliffhangerOnFinal: escalatingCliffLast,
+      });
+
+      let finalSlides = pkg.slides;
+      let warningMsg: string | undefined;
+
+      if (withVoice) {
+        const voiced: QuestionSlide[] = [];
+        for (let i = 0; i < pkg.slides.length; i++) {
+          if (warningMsg) {
+            voiced.push(pkg.slides[i]);
+            continue;
+          }
+          const res = await generateSlideVoiceoverSafe(
+            pkg.slides[i],
+            voiceName,
+            voiceMode,
+            (stepLabel) => setStatusText(`المستوى ${i + 1} من 3: ${stepLabel}`)
+          );
+          voiced.push(res.slide);
+          if (res.warning) warningMsg = res.warning;
+        }
+        finalSlides = voiced;
+      }
+
+      onInsertSlides(
+        finalSlides,
+        insertMode,
+        withVoice && !warningMsg,
+        warningMsg ??
+          'تم تجهيز شورتس الـ 3 مستويات (9:16) مع ربط اللايك والاشتراك والتعليقات بنجاح!',
+        false,
+        pkg.templatePatch,
+        pkg.timingPatch
+      );
+      setStatusText('');
+      window.dispatchEvent(
+        new CustomEvent('shortvedio:presenter-demo', { detail: { pose: 'celebrate' } })
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر تجهيز باقة الشورتس التصاعدية.');
+      setStatusText('');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleBuildAlternating20Pack = (insertMode: 'append' | 'replace' = 'replace') => {
+    setErrorMsg('');
+    setPendingAiReview(null);
+    const safeMarathonCount = Math.max(5, Math.min(60, Math.round(Number(marathonCount) || 20)));
+    const pkg = buildAlternating20MarathonPackage({
+      topic: topic.trim() || undefined,
+      presetId: selectedLongformPresetId ?? 'marathonGrandArena',
+      targetCount: safeMarathonCount,
+    });
+    try {
+      void navigator.clipboard?.writeText(pkg.chaptersText).catch(() => {});
+    } catch {
+      // ignore clipboard errors
+    }
+    const bumperCount = Math.max(0, Math.ceil(safeMarathonCount / 5) - 1);
+    onInsertSlides(
+      pkg.slides,
+      insertMode,
+      false,
+      `تم بناء ماراثون الـ ${safeMarathonCount} لغزاً المتنوع (~${pkg.estimatedMinutes} دقيقة · 16:9) مع ${bumperCount} فواصل تفاعلية ونسخ فصول يوتيوب تلقائياً!`,
+      false,
+      pkg.templatePatch,
+      pkg.timingPatch
+    );
+    window.dispatchEvent(
+      new CustomEvent('shortvedio:presenter-demo', { detail: { pose: 'celebrate' } })
+    );
   };
 
   const handleConsultAi = async (customMessage?: string) => {
@@ -1629,32 +1769,45 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
           </button>
         )}
 
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+        <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
+          <button
+            type="button"
+            disabled={isGenerating || isBatchGenerating}
+            onClick={() => setSubTab('director')}
+            className={`flex items-center justify-center gap-1 py-2 px-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+              subTab === 'director'
+                ? 'bg-[#00B050] text-white'
+                : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+            }`}
+          >
+            <Clapperboard className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">المخرج الذكي</span>
+          </button>
           <button
             type="button"
             disabled={isGenerating || isBatchGenerating}
             onClick={() => setSubTab('direct')}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-1 py-2 px-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
               subTab === 'direct'
                 ? 'bg-[#00B050] text-white'
                 : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
             }`}
           >
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
-            <span>توليد مباشر</span>
+            <span className="truncate">توليد مباشر</span>
           </button>
           <button
             type="button"
             disabled={isGenerating}
             onClick={() => setSubTab('bank')}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+            className={`flex items-center justify-center gap-1 py-2 px-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
               subTab === 'bank'
                 ? 'bg-[#00B050] text-white'
                 : 'text-[var(--pmuted)] hover:text-[var(--ptxt)]'
             }`}
           >
             <Brain className="w-3.5 h-3.5 shrink-0" />
-            <span>بنك الذاكرة والمستشار</span>
+            <span className="truncate">بنك الذاكرة</span>
           </button>
         </div>
 
@@ -1681,8 +1834,23 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
         )}
       </div>
 
-      {/* Category Selector (Hidden in dedicated Reminder or Math workspaces) */}
-      {workspaceType !== 'reminder' && workspaceType !== 'math' && (
+      {/* ================= SUB-TAB 0: AI STUDIO DIRECTOR COMPOSER ================= */}
+      {subTab === 'director' && (
+        <AiDirectorComposer
+          existingQuestions={existingQuestions}
+          hasExistingSlides={hasExistingSlides}
+          voiceName={voiceName}
+          targetFolderId={targetFolderId}
+          onVoiceChange={onVoiceChange}
+          onInsertSlides={onInsertSlides}
+          onSavedToBank={() => {
+            void refreshBank();
+          }}
+        />
+      )}
+
+      {/* Category Selector (Hidden in dedicated Reminder, Math, or AI Director tabs) */}
+      {subTab !== 'director' && workspaceType !== 'reminder' && workspaceType !== 'math' && (
         <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-bold text-[var(--ptxt)]">المجال / التصنيف المطلوب:</span>
@@ -1722,6 +1890,7 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
       )}
 
       {/* Content Mode Switch: Unlocked for viralTrends (all 13 games) & narrative */}
+      {subTab !== 'director' && (
       <div className="flex flex-col gap-2">
         {workspaceType === 'viralTrends' ? (
           <div className="flex flex-col gap-1.5 p-1.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
@@ -1829,10 +1998,10 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
           </div>
         )}
 
-        {(contentType === 'storyScene' ||
-          contentType === 'zoomMystery' ||
-          contentType === 'spotDiff' ||
-          contentType === 'silhouetteGuess') && (
+        {contentType === 'storyScene' ||
+        contentType === 'zoomMystery' ||
+        contentType === 'spotDiff' ||
+        contentType === 'silhouetteGuess' ? (
           <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#00B050]/10 border border-[#00B050]/35 cursor-pointer">
             <input
               type="checkbox"
@@ -1844,7 +2013,19 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
               🎨 توليد رسم توضيحي بالذكاء الاصطناعي تلقائياً لكل شريحة (متوافق مع الباقة المجانية)
             </span>
           </label>
-        )}
+        ) : contentType !== 'reminderKaraoke' && contentType !== 'stickmanScene' ? (
+          <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--pline)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoAllRiddleIllustrations}
+              onChange={(e) => setAutoAllRiddleIllustrations(e.target.checked)}
+              className="w-4 h-4 accent-[#00B050] rounded cursor-pointer shrink-0"
+            />
+            <span className="text-[11px] font-bold text-[var(--ptxt)]">
+              🎨 رسم صور توضيحية ذكية لجميع الألغاز تلقائياً (تعزز التفاعل والفهم البصري)
+            </span>
+          </label>
+        ) : null}
 
         {contentType === 'dialogue' && (
           <div className="px-3 py-2 rounded-lg bg-sky-500/10 border border-sky-500/35 text-[11px] font-bold text-sky-300 leading-relaxed">
@@ -1990,6 +2171,7 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
           </label>
         )}
       </div>
+      )}
 
       {/* ================= SUB-TAB 1: DIRECT GENERATION ================= */}
       {subTab === 'direct' && (
@@ -2119,6 +2301,113 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
             )}
           </div>
 
+          {/* 1-Click Viral "لغز فقط" Studio Quick Packs (Shorts 9:16 & Marathon 16:9) */}
+          <div className="flex flex-col gap-2.5 p-3 rounded-xl bg-[var(--surface)] border border-[var(--gold)]/35">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-[var(--gold)]" />
+                <span className="text-[11px] font-extrabold text-[var(--ptxt)]">
+                  باقات «لغز فقط» الجاهزة بضغطة واحدة (شورتس + طويل 16:9)
+                </span>
+              </div>
+              <span className="text-[10px] font-mono-nums text-[var(--pmuted)]">جاهز للنشر</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+              {ESCALATING_3_PRESETS.map((pack) => (
+                <button
+                  key={pack.id}
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => setEscalatingPresetId(pack.id)}
+                  className={`flex flex-col gap-0.5 p-2 rounded-lg border text-right cursor-pointer transition-colors ${
+                    escalatingPresetId === pack.id
+                      ? 'bg-[#00B050]/12 border-[#00B050] text-[var(--ptxt)]'
+                      : 'bg-[var(--panel)] border-[var(--pline)] hover:border-[var(--gold)] text-[var(--pmuted)]'
+                  }`}
+                >
+                  <span className="text-[10.5px] font-extrabold text-[var(--ptxt)] truncate">
+                    {pack.emoji} {pack.label}
+                  </span>
+                  <span className="text-[9.5px] leading-snug line-clamp-2">{pack.description}</span>
+                </button>
+              ))}
+            </div>
+
+            <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={escalatingCliffLast}
+                onChange={(e) => setEscalatingCliffLast(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[#00B050] rounded cursor-pointer shrink-0"
+              />
+              <span className="text-[10px] font-bold text-[var(--ptxt)]">
+                💬 إخفاء حل المستوى الثالث (تشويق بالتعليقات لرفع نسبة الإكمال 120%+)
+              </span>
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)]">
+              <span className="text-[10.5px] font-bold text-[var(--ptxt)]">
+                عدد ألغاز الماراثون (5–60):
+              </span>
+              <div className="flex items-center gap-1">
+                {[15, 20, 25, 30, 40].map((mc) => (
+                  <button
+                    key={mc}
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => setMarathonCount(mc)}
+                    className={`px-2 py-0.5 rounded text-[10.5px] font-mono-nums font-bold cursor-pointer transition-colors ${
+                      marathonCount === mc
+                        ? 'bg-[var(--gold)] text-[#0f172a]'
+                        : 'bg-[var(--surface)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    {mc}
+                  </button>
+                ))}
+                <input
+                  type="number"
+                  min={5}
+                  max={60}
+                  value={marathonCount}
+                  disabled={isGenerating}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    if (Number.isFinite(v)) setMarathonCount(Math.max(5, Math.min(60, v)));
+                  }}
+                  aria-label="عدد ألغاز الماراثون المخصص"
+                  className="w-12 px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--pline)] text-[10.5px] font-mono-nums font-bold text-center text-[var(--ptxt)] focus:border-[var(--gold)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void handleBuildEscalating3Pack('replace')}
+                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#00B050] hover:bg-[#00c85b] disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer transition-colors"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>تجهيز شورتس الـ 3 مستويات (9:16)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => handleBuildAlternating20Pack('replace')}
+                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--gold)]/15 hover:bg-[var(--gold)]/25 border border-[var(--gold)]/55 disabled:opacity-50 text-[var(--gold)] text-[11px] font-bold cursor-pointer transition-colors"
+              >
+                <Video className="w-3.5 h-3.5" />
+                <span>
+                  بناء ماراثون الـ {marathonCount} لغزاً (16:9 · ~
+                  {Math.max(2, Math.round((marathonCount * 25) / 60))} د)
+                </span>
+              </button>
+            </div>
+          </div>
+
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-[var(--ptxt)]">
@@ -2189,8 +2478,8 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
               <div className="flex items-center gap-1 p-1 rounded-lg bg-[var(--surface)] border border-[var(--pline)]">
                 {(videoFormatMode === 'longform'
                   ? contentType === 'stickmanScene' || contentType === 'reminderKaraoke'
-                    ? [8, 12, 16, 20]
-                    : [10, 15, 20, 25, 30]
+                    ? [8, 12, 16, 20, 30]
+                    : [10, 15, 20, 25, 30, 40]
                   : contentType === 'stickmanScene' || contentType === 'reminderKaraoke'
                     ? [3, 5, 6, 8]
                     : [1, 2, 3, 5, 8]
@@ -2209,6 +2498,19 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
                     {n}
                   </button>
                 ))}
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={count}
+                  disabled={isGenerating}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    if (Number.isFinite(v)) setCount(Math.max(1, Math.min(60, v)));
+                  }}
+                  title="عدد مخصص (1 إلى 60)"
+                  className="w-11 py-1 px-1 rounded-md bg-[var(--panel)] border border-[var(--pline)] text-[11px] font-mono-nums font-bold text-center text-[var(--ptxt)] focus:border-[#00B050] focus:outline-none"
+                />
               </div>
             </div>
 
@@ -2727,6 +3029,7 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
       )}
 
       {/* AI Voiceover Settings (Shared for direct generation AND 1-click bank->video) */}
+      {subTab !== 'director' && (
       <div className="flex flex-col gap-3 p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--pline)]">
         <label className="flex items-center justify-between gap-3 cursor-pointer">
           <div className="flex items-center gap-2">
@@ -2833,6 +3136,7 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Stored Bank List (Visible in Bank Tab) */}
       {subTab === 'bank' && (
@@ -3065,14 +3369,14 @@ export const AiGeneratorPanel: React.FC<AiGeneratorPanelProps> = ({
         </div>
       )}
 
-      {statusText && (
+      {subTab !== 'director' && statusText && (
         <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#00B050]/12 border border-[#00B050]/35 text-xs text-[#00B050] dark:text-[#6ee7b7]">
           <Loader2 className="w-4 h-4 animate-spin shrink-0" />
           <span>{statusText}</span>
         </div>
       )}
 
-      {errorMsg && (
+      {subTab !== 'director' && errorMsg && (
         <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-400">
           {errorMsg}
         </div>

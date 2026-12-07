@@ -1,5 +1,4 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { User } from 'firebase/auth';
 import {
   ArrowRight,
   Bot,
@@ -13,6 +12,7 @@ import {
   Globe,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Loader2,
   Lock,
   Menu,
@@ -38,28 +38,16 @@ import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
-import type { YoutubePublishKit } from './services/aiClient';
+import { useAudioDurationSync } from './hooks/useAudioDurationSync';
+import { useCloudSyncController } from './hooks/useCloudSyncController';
+import { useProjectHistory } from './hooks/useProjectHistory';
+import { useYouTubePublishing } from './hooks/useYouTubePublishing';
 import { fetchAiPresenterStatus } from './services/aiPresenterClient';
 import {
-  CloudSyncMeta,
   deleteCloudProject,
-  getCloudSyncMeta,
   pushSingleProjectToCloud,
-  signInWithGoogleForSync,
-  signOutFirebaseUser,
-  subscribeFirebaseUser,
-  syncFullWorkspaceWithCloud,
 } from './services/firebaseClient';
-import {
-  YouTubeChannelInfo,
-  YouTubePlaylistItem,
-  YouTubePrivacyStatus,
-  completeApkWebLoginFromBrowser,
-  connectYouTubeWithPopup,
-  disconnectYouTubeSession,
-  fetchMyYouTubePlaylists,
-  initYouTubeAuthListener,
-} from './services/youtubeClient';
+import { completeApkWebLoginFromBrowser } from './services/youtubeClient';
 import {
   applyBrandKitToTemplate,
   getBoundBrandKitForWorkspace,
@@ -71,6 +59,7 @@ import {
   deepCloneSlide,
   deepCloneValue,
   deleteProjectFromStore,
+  getLastActiveProjectIdForWorkspace,
   listProjectsFromStore,
   loadProjectById,
   loadProjectFromStore,
@@ -89,6 +78,9 @@ import {
   QuizProject,
   STUDIO_THEME_ORDER,
   SlideType,
+  StudioLayerId,
+  TemplateSettings,
+  TimingSettings,
   VIRAL_GAME_OPTIONS,
   WORKSPACE_TYPES,
   applyChannelThemePreset,
@@ -109,7 +101,7 @@ import { setRootBackHandler } from './utils/androidBack';
 import { buildChallengeShareUrlAsync } from './utils/challengeShare';
 import { isAndroidNativeApp } from './utils/nativeDownload';
 
-type StudioTab = 'slides' | 'ai' | 'avatar' | 'template' | 'audio' | 'import' | 'youtube';
+type StudioTab = 'slides' | 'layers' | 'ai' | 'avatar' | 'template' | 'audio' | 'import' | 'youtube';
 type MobileStageMode = 'compact' | 'expanded' | 'collapsed';
 type StudioUiTheme = 'darkGold' | 'midnightPro' | 'emeraldStudio' | 'lightSand';
 
@@ -124,9 +116,10 @@ const UI_THEME_STORAGE_KEY = 'quizpro_reels_ui_theme_v1';
 const UI_MODE_STORAGE_KEY = 'quizpro_studio_ui_mode_v1';
 type StudioUiMode = 'simple' | 'pro';
 
-// Module loaders for code-splitting + background idle preloading
+// Module loaders for code-splitting (on-demand per active tab/modal)
 const loadShortsPreviewStage = () => import('./components/ShortsPreviewStage');
 const loadSlidesEditorPanel = () => import('./components/SlidesEditorPanel');
+const loadLayerManagerPanel = () => import('./components/LayerManagerPanel');
 const loadAiGeneratorPanel = () => import('./components/AiGeneratorPanel');
 const loadAvatarMotionPanel = () => import('./components/AvatarMotionPanel');
 const loadTemplateDesignPanel = () => import('./components/TemplateDesignPanel');
@@ -150,6 +143,9 @@ const ShortsPreviewStage = lazy(() =>
 );
 const SlidesEditorPanel = lazy(() =>
   loadSlidesEditorPanel().then((m) => ({ default: m.SlidesEditorPanel }))
+);
+const LayerManagerPanel = lazy(() =>
+  loadLayerManagerPanel().then((m) => ({ default: m.LayerManagerPanel }))
 );
 const AiGeneratorPanel = lazy(() =>
   loadAiGeneratorPanel().then((m) => ({ default: m.AiGeneratorPanel }))
@@ -210,6 +206,9 @@ function preloadStudioTab(tab: StudioTab): void {
   switch (tab) {
     case 'slides':
       void loadSlidesEditorPanel();
+      break;
+    case 'layers':
+      void loadLayerManagerPanel();
       break;
     case 'ai':
       void loadAiGeneratorPanel();
@@ -355,30 +354,35 @@ const ApkWebLoginBridge: React.FC<{ onStayInWeb: () => void }> = ({ onStayInWeb 
   );
 };
 
-function buildDefaultPublishKit(proj: QuizProject): YoutubePublishKit {
-  const targetSlides = proj.slides;
-  const firstQ = (targetSlides[0]?.question || 'تحدي المعلومات').trim();
-  const shortQ = firstQ.length > 48 ? `${firstQ.slice(0, 48)}...` : firstQ;
-  const isShorts = proj.template.aspectRatio !== '16:9';
-  const hashtags = isShorts
-    ? ['#Shorts', '#أسئلة', '#تحدي_المعلومات', '#اختبر_ذكاءك', '#ثقافة_عامة']
-    : ['#أسئلة', '#تحدي_المعلومات', '#اختبر_ذكاءك', '#ثقافة_عامة'];
-  const title = isShorts ? `${shortQ} #Shorts` : `تحدي الأسئلة: ${shortQ}`;
-  const description = `هل تستطيع الإجابة على ${
-    targetSlides.length > 1 ? `جميع الأسئلة (${targetSlides.length} أسئلة)` : 'هذا السؤال'
-  } قبل انتهاء الوقت؟ ⏱️🔥\nاكتب نتيجتك في التعليقات ولا تنسَ الاشتراك في القناة!\n\n${hashtags.join(' ')}`;
-  const tags = ['أسئلة', 'تحدي المعلومات', 'اختبر ذكاءك', 'شورتس', 'ثقافة عامة', 'مسابقات'];
-  const pinnedComment =
-    targetSlides.length > 1
-      ? `كم إجابة صحيحة جبت من أصل ${targetSlides.length}؟ اكتب نتيجتك في التعليقات 👇🔥`
-      : 'هل عرفت الإجابة الصحيحة قبل انتهاء المؤقت؟ اكتب نعم أو لا في التعليقات 👇🔥';
-
-  return { title, description, hashtags, tags, pinnedComment };
+function syncBrowserUrlForProject(projectId: string): void {
+  if (typeof window === 'undefined' || window.location.protocol === 'file:') return;
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    if (window.location.pathname.endsWith('/challenge') || searchParams.has('apk_login')) {
+      return;
+    }
+    const baseRaw = (import.meta.env.BASE_URL || '/').trim();
+    const base =
+      baseRaw && baseRaw !== '/' && baseRaw !== './'
+        ? baseRaw.endsWith('/')
+          ? baseRaw.slice(0, -1)
+          : baseRaw
+        : '';
+    const seriesId = searchParams.get('seriesId');
+    const qs = seriesId ? `?seriesId=${encodeURIComponent(seriesId)}` : '';
+    const targetUrl = `${base}/advanced/${encodeURIComponent(projectId)}${qs}`;
+    if (`${window.location.pathname}${window.location.search}` !== targetUrl) {
+      window.history.replaceState(null, '', targetUrl);
+    }
+  } catch {
+    // ignore URL sync errors in restricted frames
+  }
 }
 
 export interface AppProps {
   initialProjectId?: string;
   initialWorkspaceType?: ProjectWorkspaceType;
+  initialGameSlideType?: SlideType;
   returnLabel?: string;
   onBackToStudio?: () => void;
   onOpenSeriesStudio?: () => void;
@@ -387,6 +391,7 @@ export interface AppProps {
 export default function App({
   initialProjectId,
   initialWorkspaceType,
+  initialGameSlideType,
   returnLabel,
   onBackToStudio,
   onOpenSeriesStudio,
@@ -397,6 +402,7 @@ export default function App({
   const [isLoaded, setIsLoaded] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioTab>('slides');
   const [tabHistory, setTabHistory] = useState<StudioTab[]>([]);
+  const [selectedLayerId, setSelectedLayerId] = useState<StudioLayerId | null>(null);
   const [mobileStageMode, setMobileStageMode] = useState<MobileStageMode>('compact');
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
   const [isExportOpen, setIsExportOpen] = useState(false);
@@ -437,51 +443,53 @@ export default function App({
   const [vaultTotalCount, setVaultTotalCount] = useState<number>(0);
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState(false);
   const [hapticsEnabled, setHapticsEnabledState] = useState(() => isHapticsEnabled());
-  const [canUndo, setCanUndo] = useState(false);
-  const [canRedo, setCanRedo] = useState(false);
   const [showApkWebBridge, setShowApkWebBridge] = useState(() => {
     if (typeof window === 'undefined' || isAndroidNativeApp()) return false;
     return new URLSearchParams(window.location.search).get('apk_login') === '1';
   });
-
-  // Shared YouTube Auth + AI Publishing Kit State
-  const [publishKit, setPublishKit] = useState<YoutubePublishKit>(() =>
-    buildDefaultPublishKit(createDefaultProject())
-  );
-  const [tagsInput, setTagsInput] = useState(() =>
-    buildDefaultPublishKit(createDefaultProject()).tags.join('، ')
-  );
-  const kitEditedRef = useRef(false);
-  const [ytConnected, setYtConnected] = useState(false);
-  const [ytChannel, setYtChannel] = useState<YouTubeChannelInfo | null>(null);
-  const [ytEmail, setYtEmail] = useState<string | null>(null);
-  const [ytPlaylists, setYtPlaylists] = useState<YouTubePlaylistItem[]>([]);
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
-  const [ytPrivacy, setYtPrivacy] = useState<YouTubePrivacyStatus>('private');
-  const [ytUseSchedule, setYtUseSchedule] = useState(false);
-  const [ytScheduleLocal, setYtScheduleLocal] = useState('');
-  const [ytAutoPostComment, setYtAutoPostComment] = useState(true);
-  const [isConnectingYt, setIsConnectingYt] = useState(false);
-  const [ytAuthError, setYtAuthError] = useState('');
-
-  // Firebase Email Cloud Sync State
-  const [cloudUser, setCloudUser] = useState<User | null>(null);
-  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
-  const [cloudSyncMeta, setCloudSyncMeta] = useState<CloudSyncMeta | null>(() =>
-    getCloudSyncMeta()
-  );
-  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
-  const lastSyncedUidRef = useRef<string | null>(null);
 
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
   const hasLocalMutationRef = useRef(false);
   const autosaveTimerRef = useRef<number | null>(null);
   const projectRef = useRef(project);
   projectRef.current = project;
-  const pastRef = useRef<QuizProject[]>([]);
-  const futureRef = useRef<QuizProject[]>([]);
-  const lastHistoryPushTimeRef = useRef(0);
-  const audioSyncSigRef = useRef('');
+  const cloudUserRef = useRef<import('firebase/auth').User | null>(null);
+
+  const {
+    canUndo,
+    canRedo,
+    resetHistory,
+    updateProject,
+    handleUndo,
+    handleRedo,
+  } = useProjectHistory(projectRef, setProject, setActiveSlideIndex, hasLocalMutationRef);
+
+  const {
+    publishKit,
+    tagsInput,
+    ytConnected,
+    ytChannel,
+    ytEmail,
+    ytPlaylists,
+    selectedPlaylistId,
+    setSelectedPlaylistId,
+    ytPrivacy,
+    setYtPrivacy,
+    ytUseSchedule,
+    setYtUseSchedule,
+    ytScheduleLocal,
+    setYtScheduleLocal,
+    ytAutoPostComment,
+    setYtAutoPostComment,
+    isConnectingYt,
+    ytAuthError,
+    syncKitForLoadedProject,
+    handleUpdatePublishKit,
+    handleUpdateTagsInput,
+    handleResetDefaultKit,
+    handleConnectYouTube,
+    handleDisconnectYouTube,
+  } = useYouTubePublishing(project, projectRef, setProject, hasLocalMutationRef);
 
   useEffect(() => {
     let active = true;
@@ -529,81 +537,7 @@ export default function App({
     };
   }, [vaultRefreshTrigger]);
 
-  // Background idle preloading: let initial UI + active stage/tab finish painting first,
-  // then warm up secondary tabs and modals quietly during browser idle slices.
-  useEffect(() => {
-    if (!isLoaded || isLocked || showApkWebBridge || typeof window === 'undefined') return;
-
-    let cancelled = false;
-    const cancelHandles: Array<() => void> = [];
-
-    const scheduleIdle = (cb: () => void, fallbackDelayMs: number) => {
-      const win = window as Window & {
-        requestIdleCallback?: (fn: () => void, opts?: { timeout: number }) => number;
-        cancelIdleCallback?: (id: number) => void;
-      };
-      if (typeof win.requestIdleCallback === 'function') {
-        const id = win.requestIdleCallback(
-          () => {
-            if (!cancelled) cb();
-          },
-          { timeout: fallbackDelayMs + 1500 }
-        );
-        cancelHandles.push(() => win.cancelIdleCallback?.(id));
-      } else {
-        const id = window.setTimeout(() => {
-          if (!cancelled) cb();
-        }, fallbackDelayMs);
-        cancelHandles.push(() => window.clearTimeout(id));
-      }
-    };
-
-    const backgroundSteps: Array<() => void> = [
-      () => {
-        void loadAiGeneratorPanel();
-        void loadAudioTimingPanel();
-      },
-      () => {
-        void loadTemplateDesignPanel();
-      },
-      () => {
-        void loadAvatarMotionPanel();
-        void loadBulkImportPanel();
-        void loadYouTubePublishPanel();
-      },
-      () => {
-        void loadProjectsModal();
-        void loadQuestionBankVaultModal();
-      },
-      () => {
-        void loadExportVideoModal();
-        void loadThumbnailStudioModal();
-        void loadAiPresenterStudioModal();
-        void loadBrandKitSwitcherModal();
-        void loadContentCalendarModal();
-        void loadTranslateVideoModal();
-        void loadAppLockGate();
-      },
-    ];
-
-    const runStep = (idx: number) => {
-      if (cancelled || idx >= backgroundSteps.length) return;
-      scheduleIdle(() => {
-        backgroundSteps[idx]();
-        runStep(idx + 1);
-      }, 650 + idx * 450);
-    };
-
-    const starterTimer = window.setTimeout(() => {
-      runStep(0);
-    }, 900);
-    cancelHandles.push(() => window.clearTimeout(starterTimer));
-
-    return () => {
-      cancelled = true;
-      cancelHandles.forEach((fn) => fn());
-    };
-  }, [isLoaded, isLocked, showApkWebBridge]);
+  // Secondary tabs & modals load on demand (hover/click) instead of eager background preload storm.
 
   useEffect(() => {
     const onBatchProjectsUpdated = (e: Event) => {
@@ -749,27 +683,6 @@ export default function App({
     }
   }, [studioUiMode]);
 
-  const updateProject = useCallback(
-    (updater: (prev: QuizProject) => QuizProject, immediateHistory = false) => {
-      hasLocalMutationRef.current = true;
-      setProject((prev) => {
-        const nextRaw = updater(prev);
-        if (nextRaw === prev) return prev;
-        const next: QuizProject = { ...nextRaw, updatedAt: Date.now() };
-        const now = Date.now();
-        if (immediateHistory || now - lastHistoryPushTimeRef.current > 450 || pastRef.current.length === 0) {
-          pastRef.current = [...pastRef.current.slice(-39), prev];
-          lastHistoryPushTimeRef.current = now;
-        }
-        futureRef.current = [];
-        setCanUndo(pastRef.current.length > 0);
-        setCanRedo(false);
-        return next;
-      });
-    },
-    []
-  );
-
   const flushSaveCurrentProject = useCallback(async () => {
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
@@ -783,77 +696,15 @@ export default function App({
     }
   }, [isLoaded]);
 
-  const handleUndo = useCallback(() => {
-    const activeId = projectRef.current.id;
-    const validPast = pastRef.current.filter((snap) => snap.id === activeId);
-    if (validPast.length === 0) {
-      pastRef.current = [];
-      setCanUndo(false);
-      return;
-    }
-    triggerHaptic('light');
-    const prevSnapshot = validPast[validPast.length - 1];
-    pastRef.current = validPast.slice(0, -1);
-    futureRef.current = [
-      projectRef.current,
-      ...futureRef.current.filter((snap) => snap.id === activeId),
-    ].slice(0, 40);
-    setProject(prevSnapshot);
-    setActiveSlideIndex((idx) => Math.min(idx, Math.max(0, prevSnapshot.slides.length - 1)));
-    setCanUndo(pastRef.current.length > 0);
-    setCanRedo(futureRef.current.length > 0);
-  }, []);
-
-  const handleRedo = useCallback(() => {
-    const activeId = projectRef.current.id;
-    const validFuture = futureRef.current.filter((snap) => snap.id === activeId);
-    if (validFuture.length === 0) {
-      futureRef.current = [];
-      setCanRedo(false);
-      return;
-    }
-    triggerHaptic('light');
-    const nextSnapshot = validFuture[0];
-    futureRef.current = validFuture.slice(1);
-    pastRef.current = [
-      ...pastRef.current.filter((snap) => snap.id === activeId).slice(-39),
-      projectRef.current,
-    ];
-    setProject(nextSnapshot);
-    setActiveSlideIndex((idx) => Math.min(idx, Math.max(0, nextSnapshot.slides.length - 1)));
-    setCanUndo(pastRef.current.length > 0);
-    setCanRedo(futureRef.current.length > 0);
-  }, []);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isTextInput =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) &&
-        (target as HTMLInputElement).type !== 'range' &&
-        (target as HTMLInputElement).type !== 'checkbox' &&
-        (target as HTMLInputElement).type !== 'color';
-      if (isTextInput) return;
-
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        const key = e.key.toLowerCase();
-        if (key === 'z' && !e.shiftKey) {
-          e.preventDefault();
-          handleUndo();
-        } else if ((key === 'z' && e.shiftKey) || key === 'y') {
-          e.preventDefault();
-          handleRedo();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
-
   const activeWorkspaceType = inferProjectWorkspaceType(project);
   const activeWorkspaceMeta =
     WORKSPACE_TYPES.find((w) => w.id === activeWorkspaceType) ?? WORKSPACE_TYPES[0];
+  const activeGameMeta =
+    activeWorkspaceType === 'viralTrends'
+      ? VIRAL_GAME_OPTIONS.find(
+          (g) => g.id === (project.primaryGameType ?? project.slides[0]?.slideType)
+        )
+      : undefined;
 
   const refreshProjectsList = useCallback(async () => {
     try {
@@ -884,43 +735,58 @@ export default function App({
         const byId = await loadProjectById(initialProjectId);
         if (byId) return byId;
       }
-      const loaded = await loadProjectFromStore();
       if (initialWorkspaceType && !initialProjectId) {
-        if (inferProjectWorkspaceType(loaded) !== initialWorkspaceType) {
-          const all = await listProjectsFromStore();
-          const match = all.find(
-            (p) => (p.workspaceType ?? 'quiz4') === initialWorkspaceType
-          );
-          if (match) {
-            const loadedMatch = await loadProjectById(match.id);
-            if (loadedMatch) return loadedMatch;
+        const lastWsId = await getLastActiveProjectIdForWorkspace(
+          initialWorkspaceType,
+          initialGameSlideType
+        );
+        if (lastWsId) {
+          const byWs = await loadProjectById(lastWsId);
+          if (
+            byWs &&
+            inferProjectWorkspaceType(byWs) === initialWorkspaceType &&
+            (!initialGameSlideType ||
+              (byWs.primaryGameType ?? byWs.slides[0]?.slideType) === initialGameSlideType)
+          ) {
+            return byWs;
           }
-          return createWorkspaceProject(initialWorkspaceType);
         }
+        const all = await listProjectsFromStore();
+        const match = all.find((p) => {
+          if ((p.workspaceType ?? 'quiz4') !== initialWorkspaceType) return false;
+          if (initialWorkspaceType === 'viralTrends' && initialGameSlideType) {
+            return p.primarySlideType === initialGameSlideType;
+          }
+          return true;
+        });
+        if (match) {
+          const loadedMatch = await loadProjectById(match.id);
+          if (loadedMatch) return loadedMatch;
+        }
+        const fresh = createWorkspaceProject(
+          initialWorkspaceType,
+          undefined,
+          false,
+          initialGameSlideType
+        );
+        const boundKit = await getBoundBrandKitForWorkspace(initialWorkspaceType);
+        if (boundKit) {
+          fresh.template = applyBrandKitToTemplate(fresh.template, boundKit);
+          if (typeof boundKit.thinkingDuration === 'number' && boundKit.thinkingDuration > 0) {
+            fresh.timing = { ...fresh.timing, thinkingDuration: boundKit.thinkingDuration };
+          }
+        }
+        return fresh;
       }
-      return loaded;
+      return loadProjectFromStore();
     })();
 
     void loader.then((loaded) => {
       if (!active) return;
       if (!hasLocalMutationRef.current || (initialProjectId && loaded.id === initialProjectId)) {
         setProject(loaded);
-        if (loaded.publishKit) {
-          kitEditedRef.current = true;
-          setPublishKit({
-            title: loaded.publishKit.title,
-            description: loaded.publishKit.description,
-            hashtags: [...loaded.publishKit.hashtags],
-            tags: [...loaded.publishKit.tags],
-            pinnedComment: loaded.publishKit.pinnedComment,
-          });
-          setTagsInput(loaded.publishKit.tags.join('، '));
-        } else {
-          kitEditedRef.current = false;
-          const fallback = buildDefaultPublishKit(loaded);
-          setPublishKit(fallback);
-          setTagsInput(fallback.tags.join('، '));
-        }
+        syncKitForLoadedProject(loaded);
+        syncBrowserUrlForProject(loaded.id);
       }
       setIsLoaded(true);
       void refreshProjectsList();
@@ -928,7 +794,98 @@ export default function App({
     return () => {
       active = false;
     };
-  }, [initialProjectId, initialWorkspaceType, refreshProjectsList]);
+  }, [initialProjectId, initialWorkspaceType, initialGameSlideType, refreshProjectsList, syncKitForLoadedProject]);
+
+  useEffect(() => {
+    const flushSave = () => {
+      if (isLoaded) {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        const current = projectRef.current;
+        void saveProjectToStore(current, {
+          preserveUpdatedAt: (current.updatedAt || 0) === 0 && !hasLocalMutationRef.current,
+        });
+      }
+    };
+    window.addEventListener('pagehide', flushSave);
+    window.addEventListener('beforeunload', flushSave);
+    return () => {
+      window.removeEventListener('pagehide', flushSave);
+      window.removeEventListener('beforeunload', flushSave);
+    };
+  }, [isLoaded]);
+
+  const switchToProject = useCallback(
+    async (
+      nextProjectRaw: QuizProject,
+      options?: {
+        goToSlidesTab?: boolean;
+        notice?: string | null;
+        markMutated?: boolean;
+        skipFlushCurrent?: boolean;
+      }
+    ) => {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      const activeCloudUser = cloudUserRef.current;
+      const outgoing = projectRef.current;
+      if (!options?.skipFlushCurrent && outgoing.id !== nextProjectRaw.id) {
+        await saveProjectToStore(outgoing, {
+          preserveUpdatedAt: (outgoing.updatedAt || 0) === 0 && !hasLocalMutationRef.current,
+        });
+        if (activeCloudUser && (outgoing.updatedAt || 0) > 0) {
+          void pushSingleProjectToCloud(outgoing).catch(() => {});
+        }
+      }
+
+      const normalized = deepCloneProject(normalizeLoadedProject(nextProjectRaw));
+
+      resetHistory(Boolean(options?.markMutated));
+      setSelectedLayerId(null);
+      setActiveSlideIndex(0);
+      setTabHistory([]);
+      if (options?.goToSlidesTab) {
+        setActiveTab('slides');
+      }
+      setCustomThumbnailBlob(null);
+      setCustomThumbnailPreviewUrl(null);
+      setAiNotice(options?.notice ?? null);
+
+      syncKitForLoadedProject(normalized);
+      setProject(normalized);
+      syncBrowserUrlForProject(normalized.id);
+      await saveProjectToStore(normalized, {
+        preserveUpdatedAt: (normalized.updatedAt || 0) === 0,
+      });
+      await refreshProjectsList();
+      if (activeCloudUser && !options?.skipFlushCurrent && (normalized.updatedAt || 0) > 0) {
+        void pushSingleProjectToCloud(normalized).catch(() => {});
+      }
+    },
+    [refreshProjectsList, resetHistory, syncKitForLoadedProject]
+  );
+
+  const {
+    cloudUser,
+    isCloudSyncing,
+    cloudSyncMeta,
+    cloudSyncError,
+    runCloudWorkspaceSync,
+    handleCloudSignIn,
+    handleCloudSignOut,
+  } = useCloudSyncController({
+    isLoaded,
+    projectRef,
+    hasLocalMutationRef,
+    switchToProject,
+    setVaultRefreshTrigger,
+    setAiNotice,
+  });
+  cloudUserRef.current = cloudUser;
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -960,186 +917,7 @@ export default function App({
     };
   }, [project, isLoaded, cloudUser, refreshProjectsList]);
 
-  useEffect(() => {
-    const flushSave = () => {
-      if (isLoaded) {
-        if (autosaveTimerRef.current !== null) {
-          window.clearTimeout(autosaveTimerRef.current);
-          autosaveTimerRef.current = null;
-        }
-        const current = projectRef.current;
-        void saveProjectToStore(current, {
-          preserveUpdatedAt: (current.updatedAt || 0) === 0 && !hasLocalMutationRef.current,
-        });
-      }
-    };
-    window.addEventListener('pagehide', flushSave);
-    window.addEventListener('beforeunload', flushSave);
-    return () => {
-      window.removeEventListener('pagehide', flushSave);
-      window.removeEventListener('beforeunload', flushSave);
-    };
-  }, [isLoaded]);
-
-  useEffect(() => {
-    return initYouTubeAuthListener((session) => {
-      setYtConnected(session.connected);
-      setYtChannel(session.channel);
-      setYtEmail(session.email);
-      if (session.connected && session.token) {
-        void fetchMyYouTubePlaylists(session.token).then(setYtPlaylists);
-      } else {
-        setYtPlaylists([]);
-        setSelectedPlaylistId('');
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    if (kitEditedRef.current) return;
-    const fallback = buildDefaultPublishKit(project);
-    setPublishKit(fallback);
-    setTagsInput(fallback.tags.join('، '));
-  }, [project.id, project.slides, project.template.aspectRatio]);
-
-  const handleUpdatePublishKit = useCallback(
-    (updater: (prev: YoutubePublishKit) => YoutubePublishKit) => {
-      kitEditedRef.current = true;
-      hasLocalMutationRef.current = true;
-      setPublishKit((prev) => {
-        const next = updater(prev);
-        setProject((proj) => ({ ...proj, publishKit: next, updatedAt: Date.now() }));
-        return next;
-      });
-    },
-    []
-  );
-
-  const handleUpdateTagsInput = useCallback((val: string) => {
-    kitEditedRef.current = true;
-    hasLocalMutationRef.current = true;
-    setTagsInput(val);
-    const parsedTags = val
-      .split(/[،,]/)
-      .map((t) => t.trim())
-      .filter(Boolean);
-    setProject((proj) => {
-      const baseKit = proj.publishKit ?? buildDefaultPublishKit(proj);
-      return {
-        ...proj,
-        publishKit: { ...baseKit, tags: parsedTags },
-        updatedAt: Date.now(),
-      };
-    });
-  }, []);
-
-  const handleResetDefaultKit = useCallback(() => {
-    kitEditedRef.current = false;
-    hasLocalMutationRef.current = true;
-    const fallback = buildDefaultPublishKit(projectRef.current);
-    setPublishKit(fallback);
-    setTagsInput(fallback.tags.join('، '));
-    setProject((proj) => ({ ...proj, publishKit: undefined, updatedAt: Date.now() }));
-  }, []);
-
-  const handleConnectYouTube = useCallback(async () => {
-    if (isConnectingYt) return;
-    setIsConnectingYt(true);
-    setYtAuthError('');
-    try {
-      const res = await connectYouTubeWithPopup();
-      setYtConnected(true);
-      setYtChannel(res.channel);
-      setYtEmail(res.email);
-      const pls = await fetchMyYouTubePlaylists(res.accessToken);
-      setYtPlaylists(pls);
-    } catch (err) {
-      setYtAuthError(err instanceof Error ? err.message : 'تعذر ربط حساب Google / YouTube.');
-    } finally {
-      setIsConnectingYt(false);
-    }
-  }, [isConnectingYt]);
-
-  const handleDisconnectYouTube = useCallback(async () => {
-    setYtAuthError('');
-    await disconnectYouTubeSession();
-    setYtConnected(false);
-    setYtChannel(null);
-    setYtEmail(null);
-    setYtPlaylists([]);
-    setSelectedPlaylistId('');
-  }, []);
-
-  const switchToProject = useCallback(
-    async (
-      nextProjectRaw: QuizProject,
-      options?: {
-        goToSlidesTab?: boolean;
-        notice?: string | null;
-        markMutated?: boolean;
-        skipFlushCurrent?: boolean;
-      }
-    ) => {
-      if (autosaveTimerRef.current !== null) {
-        window.clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      const outgoing = projectRef.current;
-      if (!options?.skipFlushCurrent && outgoing.id !== nextProjectRaw.id) {
-        await saveProjectToStore(outgoing, {
-          preserveUpdatedAt: (outgoing.updatedAt || 0) === 0 && !hasLocalMutationRef.current,
-        });
-        if (cloudUser && (outgoing.updatedAt || 0) > 0) {
-          void pushSingleProjectToCloud(outgoing).catch(() => {});
-        }
-      }
-
-      const normalized = deepCloneProject(normalizeLoadedProject(nextProjectRaw));
-
-      pastRef.current = [];
-      futureRef.current = [];
-      lastHistoryPushTimeRef.current = 0;
-      setCanUndo(false);
-      setCanRedo(false);
-      hasLocalMutationRef.current = Boolean(options?.markMutated);
-      audioSyncSigRef.current = '';
-      setActiveSlideIndex(0);
-      setTabHistory([]);
-      if (options?.goToSlidesTab) {
-        setActiveTab('slides');
-      }
-      setCustomThumbnailBlob(null);
-      setCustomThumbnailPreviewUrl(null);
-      setAiNotice(options?.notice ?? null);
-
-      if (normalized.publishKit) {
-        kitEditedRef.current = true;
-        setPublishKit({
-          title: normalized.publishKit.title,
-          description: normalized.publishKit.description,
-          hashtags: [...normalized.publishKit.hashtags],
-          tags: [...normalized.publishKit.tags],
-          pinnedComment: normalized.publishKit.pinnedComment,
-        });
-        setTagsInput(normalized.publishKit.tags.join('، '));
-      } else {
-        kitEditedRef.current = false;
-        const fallback = buildDefaultPublishKit(normalized);
-        setPublishKit(fallback);
-        setTagsInput(fallback.tags.join('، '));
-      }
-
-      setProject(normalized);
-      await saveProjectToStore(normalized, {
-        preserveUpdatedAt: (normalized.updatedAt || 0) === 0,
-      });
-      await refreshProjectsList();
-      if (cloudUser && !options?.skipFlushCurrent && (normalized.updatedAt || 0) > 0) {
-        void pushSingleProjectToCloud(normalized).catch(() => {});
-      }
-    },
-    [cloudUser, refreshProjectsList]
-  );
+  useAudioDurationSync(isLoaded, project, setProject);
 
   const handleSplitSlideToProject = useCallback(
     async (slideIdx: number) => {
@@ -1159,6 +937,7 @@ export default function App({
         id: createUniqueId('proj'),
         name: snippet ? `${kindLabel}: ${snippet}` : `${curr.name} — ${kindLabel}`,
         workspaceType: wsType,
+        primaryGameType: curr.primaryGameType,
         preferredAiVoice: curr.preferredAiVoice,
         slides: [deepCloneSlide(sourceSlide, true)],
         template: deepCloneValue(curr.template),
@@ -1192,6 +971,7 @@ export default function App({
         id: createUniqueId('proj'),
         name: snippet ? `${kindLabel}: ${snippet}` : `${curr.name} — ${kindLabel}`,
         workspaceType: wsType,
+        primaryGameType: curr.primaryGameType,
         preferredAiVoice: curr.preferredAiVoice,
         slides: [deepCloneSlide(slide, true)],
         template: deepCloneValue(curr.template),
@@ -1207,11 +987,21 @@ export default function App({
 
   const handleCreateBlankProject = useCallback(async () => {
     triggerHaptic('medium');
-    const wsType = inferProjectWorkspaceType(projectRef.current);
+    const current = projectRef.current;
+    const wsType = inferProjectWorkspaceType(current);
+    const gameSlideType =
+      wsType === 'viralTrends'
+        ? current.primaryGameType ?? current.slides[0]?.slideType
+        : undefined;
     const meta = WORKSPACE_TYPES.find((w) => w.id === wsType) ?? WORKSPACE_TYPES[0];
     const existing = await listProjectsFromStore();
     const sameWsCount = existing.filter((p) => (p.workspaceType ?? 'quiz4') === wsType).length;
-    const fresh = createWorkspaceProject(wsType, `${meta.shortLabel} ${sameWsCount + 1}`, true);
+    const fresh = createWorkspaceProject(
+      wsType,
+      `${meta.shortLabel} ${sameWsCount + 1}`,
+      true,
+      gameSlideType
+    );
     const boundKit = await getBoundBrandKitForWorkspace(wsType);
     if (boundKit) {
       fresh.template = applyBrandKitToTemplate(fresh.template, boundKit);
@@ -1248,6 +1038,18 @@ export default function App({
       if (currentWs === wsType) return;
 
       const meta = WORKSPACE_TYPES.find((w) => w.id === wsType) ?? WORKSPACE_TYPES[0];
+      const lastWsId = await getLastActiveProjectIdForWorkspace(wsType);
+      if (lastWsId) {
+        const lastLoaded = await loadProjectById(lastWsId);
+        if (lastLoaded && inferProjectWorkspaceType(lastLoaded) === wsType) {
+          await switchToProject(lastLoaded, {
+            goToSlidesTab: true,
+            notice: `تم الانتقال إلى مساحة عمل «${meta.label}» ✓`,
+          });
+          return;
+        }
+      }
+
       const existing = await listProjectsFromStore();
       const match = existing.find((p) => (p.workspaceType ?? 'quiz4') === wsType);
       if (match) {
@@ -1311,10 +1113,26 @@ export default function App({
 
       const current = projectRef.current;
       const currentWs = inferProjectWorkspaceType(current);
-      const currentPrimary = current.slides[activeSlideIndex]?.slideType ?? current.slides[0]?.slideType;
+      const currentPrimary = current.primaryGameType ?? current.slides[activeSlideIndex]?.slideType ?? current.slides[0]?.slideType;
       if (currentWs === 'viralTrends' && currentPrimary === slideType) {
         setActiveTab('slides');
         return;
+      }
+
+      const lastGameId = await getLastActiveProjectIdForWorkspace('viralTrends', slideType);
+      if (lastGameId) {
+        const lastLoaded = await loadProjectById(lastGameId);
+        if (
+          lastLoaded &&
+          inferProjectWorkspaceType(lastLoaded) === 'viralTrends' &&
+          (lastLoaded.primaryGameType ?? lastLoaded.slides[0]?.slideType) === slideType
+        ) {
+          await switchToProject(lastLoaded, {
+            goToSlidesTab: true,
+            notice: `تم فتح قسم «${label}» ✓`,
+          });
+          return;
+        }
       }
 
       const existing = await listProjectsFromStore();
@@ -1425,264 +1243,6 @@ export default function App({
     },
     [cloudUser, refreshProjectsList, switchToProject]
   );
-
-  const runCloudWorkspaceSync = useCallback(
-    async (showStatusNotice = false) => {
-      setIsCloudSyncing(true);
-      setCloudSyncError(null);
-      try {
-        const result = await syncFullWorkspaceWithCloud(projectRef.current);
-        const nextMeta = getCloudSyncMeta();
-        setCloudSyncMeta(nextMeta);
-        setVaultRefreshTrigger((n) => n + 1);
-        window.dispatchEvent(new Event('quizpro-cloud-synced'));
-
-        const current = projectRef.current;
-        const currentIsUntouchedDefault =
-          current.id === 'default-shorts-project' &&
-          (current.updatedAt || 0) === 0 &&
-          !hasLocalMutationRef.current;
-
-        if (result.workspace.updatedActiveProject && !hasLocalMutationRef.current) {
-          await switchToProject(result.workspace.updatedActiveProject, {
-            skipFlushCurrent: true,
-            markMutated: false,
-          });
-        } else if (currentIsUntouchedDefault && result.workspace.newestCloudProject) {
-          await switchToProject(result.workspace.newestCloudProject, {
-            skipFlushCurrent: true,
-            markMutated: false,
-          });
-        }
-
-        if (showStatusNotice) {
-          const totalPulled =
-            result.bank.pulled +
-            result.workspace.projectsPulled +
-            result.workspace.presetsPulled;
-          const emailLabel = nextMeta?.lastSyncedEmail || '';
-          setAiNotice(
-            totalPulled > 0
-              ? `تمت مزامنة الإيميل (${emailLabel}) واسترجاع ${result.workspace.projectsPulled} مشاريع و ${result.bank.pulled} أسئلة و ${result.workspace.presetsPulled} ستايل ☁️✓`
-              : `حسابك (${emailLabel}) متصل ومتزامن بالكامل مع السحابة ☁️✓`
-          );
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'تعذر إتمام المزامنة السحابية.';
-        setCloudSyncError(msg);
-      } finally {
-        setIsCloudSyncing(false);
-      }
-    },
-    [switchToProject]
-  );
-
-  const handleCloudSignIn = useCallback(async () => {
-    if (isCloudSyncing) return;
-    triggerHaptic('medium');
-    setIsCloudSyncing(true);
-    setCloudSyncError(null);
-    try {
-      const user = await signInWithGoogleForSync();
-      setCloudUser(user);
-      lastSyncedUidRef.current = user.uid;
-      await runCloudWorkspaceSync(true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر تسجيل الدخول بحساب Google.';
-      setCloudSyncError(msg);
-      setIsCloudSyncing(false);
-    }
-  }, [isCloudSyncing, runCloudWorkspaceSync]);
-
-  const handleCloudSignOut = useCallback(async () => {
-    setCloudSyncError(null);
-    lastSyncedUidRef.current = null;
-    await signOutFirebaseUser();
-    setCloudUser(null);
-    setAiNotice('تم تسجيل الخروج من الحساب السحابي. مشاريعك المحلية ما زالت محفوظة على الجهاز.');
-  }, []);
-
-  useEffect(() => {
-    return subscribeFirebaseUser((user) => {
-      setCloudUser(user);
-      if (!user) {
-        lastSyncedUidRef.current = null;
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!isLoaded || !cloudUser) return;
-    if (lastSyncedUidRef.current === cloudUser.uid) return;
-    lastSyncedUidRef.current = cloudUser.uid;
-    void runCloudWorkspaceSync(true);
-  }, [isLoaded, cloudUser, runCloudWorkspaceSync]);
-
-  useEffect(() => {
-    if (!isLoaded) return;
-    const targetProjectId = project.id;
-    const urls: string[] = [];
-    if (project.template.introHookAudio?.dataUrl) {
-      urls.push(
-        `h:${project.template.introHookAudio.dataUrl.slice(0, 32)}:${project.template.introHookAudio.dataUrl.length}`
-      );
-    }
-    if (project.template.endCardAudio?.dataUrl) {
-      urls.push(
-        `e:${project.template.endCardAudio.dataUrl.slice(0, 32)}:${project.template.endCardAudio.dataUrl.length}`
-      );
-    }
-    (
-      [
-        'questionEnter',
-        'optionEnter',
-        'countdownTick',
-        'suspense',
-        'correctReveal',
-        'slideTransition',
-        'narrativeBeat',
-        'explanationReveal',
-        'endCardEnter',
-        'bgMusic',
-      ] as const
-    ).forEach((slot) => {
-      const cfg = project.audio[slot];
-      if (cfg?.sourceType === 'custom' && cfg.customDataUrl) {
-        urls.push(`a:${slot}:${cfg.customDataUrl.slice(0, 32)}:${cfg.customDataUrl.length}`);
-      }
-    });
-    if (project.audio.ambient?.sourceType === 'custom' && project.audio.ambient.customDataUrl) {
-      urls.push(
-        `amb:${project.audio.ambient.customDataUrl.slice(0, 32)}:${project.audio.ambient.customDataUrl.length}`
-      );
-    }
-    project.slides.forEach((s, si) => {
-      if (s.voiceover?.question?.dataUrl) {
-        urls.push(`q${si}:${s.voiceover.question.dataUrl.slice(0, 32)}:${s.voiceover.question.dataUrl.length}`);
-      }
-      if (s.voiceover?.answer?.dataUrl) {
-        urls.push(`an${si}:${s.voiceover.answer.dataUrl.slice(0, 32)}:${s.voiceover.answer.dataUrl.length}`);
-      }
-      if (s.voiceover?.explanation?.dataUrl) {
-        urls.push(
-          `ex${si}:${s.voiceover.explanation.dataUrl.slice(0, 32)}:${s.voiceover.explanation.dataUrl.length}`
-        );
-      }
-      s.voiceover?.options?.forEach((o, oi) => {
-        if (o?.dataUrl) {
-          urls.push(`o${si}_${oi}:${o.dataUrl.slice(0, 32)}:${o.dataUrl.length}`);
-        }
-      });
-    });
-
-    if (urls.length === 0) {
-      audioSyncSigRef.current = '';
-      return;
-    }
-
-    const sig = `${targetProjectId}|${urls.join('|')}`;
-    if (audioSyncSigRef.current === sig) return;
-    audioSyncSigRef.current = sig;
-
-    let cancelled = false;
-    const decodeCtx =
-      typeof OfflineAudioContext !== 'undefined'
-        ? new OfflineAudioContext(1, 1, 48000)
-        : undefined;
-
-    void soundEngine
-      .syncProjectAudioDurations(project.slides, project.audio, project.template, decodeCtx)
-      .then((synced) => {
-        if (cancelled) return;
-        setProject((prev) => {
-          if (prev.id !== targetProjectId) return prev;
-          let changed = false;
-          const nextSlides = prev.slides.map((s, idx) => {
-            const ss = synced.slides[idx];
-            if (!s.voiceover || !ss?.voiceover) return s;
-            const qChanged =
-              s.voiceover.question?.dataUrl &&
-              ss.voiceover.question &&
-              Math.abs((s.voiceover.question.duration || 0) - ss.voiceover.question.duration) > 0.02;
-            const ansChanged =
-              s.voiceover.answer?.dataUrl &&
-              ss.voiceover.answer &&
-              Math.abs((s.voiceover.answer.duration || 0) - ss.voiceover.answer.duration) > 0.02;
-            const expChanged =
-              s.voiceover.explanation?.dataUrl &&
-              ss.voiceover.explanation &&
-              Math.abs((s.voiceover.explanation.duration || 0) - ss.voiceover.explanation.duration) > 0.02;
-            const optsChanged = Boolean(
-              s.voiceover.options?.some(
-                (o, oi) =>
-                  o?.dataUrl &&
-                  ss.voiceover?.options?.[oi] &&
-                  Math.abs((o.duration || 0) - ss.voiceover.options[oi]!.duration) > 0.02
-              )
-            );
-            if (!qChanged && !ansChanged && !expChanged && !optsChanged) return s;
-            changed = true;
-            return { ...s, voiceover: ss.voiceover };
-          });
-
-          const nextAudio = { ...prev.audio };
-          (
-            [
-              'questionEnter',
-              'optionEnter',
-              'countdownTick',
-              'suspense',
-              'correctReveal',
-              'slideTransition',
-              'narrativeBeat',
-              'explanationReveal',
-              'endCardEnter',
-              'bgMusic',
-            ] as const
-          ).forEach((slot) => {
-            const pCfg = prev.audio[slot];
-            const sCfg = synced.audio[slot];
-            if (
-              pCfg?.sourceType === 'custom' &&
-              pCfg.customDataUrl &&
-              sCfg?.duration &&
-              Math.abs((pCfg.duration ?? 0) - sCfg.duration) > 0.02
-            ) {
-              changed = true;
-              nextAudio[slot] = { ...pCfg, duration: sCfg.duration };
-            }
-          });
-
-          let nextTemplate = prev.template;
-          if (
-            prev.template.introHookAudio?.dataUrl &&
-            synced.template.introHookAudio &&
-            Math.abs((prev.template.introHookAudio.duration || 0) - synced.template.introHookAudio.duration) >
-              0.02
-          ) {
-            changed = true;
-            nextTemplate = { ...nextTemplate, introHookAudio: synced.template.introHookAudio };
-          }
-          if (
-            prev.template.endCardAudio?.dataUrl &&
-            synced.template.endCardAudio &&
-            Math.abs((prev.template.endCardAudio.duration || 0) - synced.template.endCardAudio.duration) >
-              0.02
-          ) {
-            changed = true;
-            nextTemplate = { ...nextTemplate, endCardAudio: synced.template.endCardAudio };
-          }
-
-          return changed
-            ? { ...prev, slides: nextSlides, audio: nextAudio, template: nextTemplate }
-            : prev;
-        });
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isLoaded, project.id, project.slides, project.audio, project.template]);
 
   const totalDuration = getTotalDuration(
     project.slides,
@@ -1813,15 +1373,16 @@ export default function App({
   }, [updateProject]);
 
   const allNavTabs: { id: StudioTab; label: string; simple?: boolean }[] = [
-    { id: 'slides', label: 'المشاهد والأسئلة', simple: true },
+    { id: 'slides', label: 'المشاهد', simple: true },
+    { id: 'layers', label: 'الطبقات', simple: true },
     { id: 'ai', label: 'توليد ذكي', simple: true },
     ...(activeWorkspaceType !== 'reminder'
-      ? [{ id: 'avatar' as const, label: 'تحركات الأفاتار' }]
+      ? [{ id: 'avatar' as const, label: 'الأفاتار' }]
       : []),
-    { id: 'template', label: 'القالب والتصميم', simple: true },
-    { id: 'audio', label: 'الأصوات والتوقيت' },
-    { id: 'import', label: 'استيراد سريع' },
-    { id: 'youtube', label: 'نشر يوتيوب', simple: true },
+    { id: 'template', label: 'القالب', simple: true },
+    { id: 'audio', label: 'الأصوات' },
+    { id: 'import', label: 'استيراد' },
+    { id: 'youtube', label: 'يوتيوب', simple: true },
   ];
   const navTabs = studioUiMode === 'simple' ? allNavTabs.filter((t) => t.simple) : allNavTabs;
 
@@ -1850,49 +1411,53 @@ export default function App({
 
   return (
     <div className="h-[100dvh] lg:h-screen flex flex-col bg-[var(--page)] text-[var(--ptxt)] overflow-hidden">
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="flex items-center justify-between gap-3 lg:gap-8 px-3.5 lg:px-6 h-13 lg:h-16 border-b border-[var(--pline)] bg-[var(--panel)] shrink-0">
-        {/* Zone 1: Sidebar Drawer Toggle (Mobile/Tablet) + Optional Back link + Wordmark */}
-        <div className="flex items-center gap-2.5 shrink-0 min-w-0">
+      {/* Top Bar Contract: 3 zones separated by gap-6 */}
+      <header className="flex items-center justify-between gap-2 lg:gap-6 px-3 lg:px-5 h-13 lg:h-15 border-b border-[var(--pline)] bg-[var(--panel)] shrink-0">
+        {/* Zone 1: On-Demand Drawer Toggle + Hub Back Link + Title + Workspace Scope */}
+        <div className="flex items-center gap-2 shrink-0 min-w-0">
           <button
             type="button"
             onClick={() => {
               triggerHaptic('light');
               setIsWorkspaceDrawerOpen(true);
             }}
-            aria-label="فتح قائمة المشاريع والأقسام"
-            className="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded-lg border border-[var(--pline)] bg-[var(--surface)] hover:border-[#00B050]/70 text-[var(--ptxt)] transition-colors cursor-pointer shrink-0"
+            aria-label="فتح قائمة الأقسام والمشاريع"
+            title="التنقل السريع بين الأقسام والمشاريع"
+            className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-[var(--pline)] bg-[var(--surface)] hover:border-[#00B050]/70 text-xs font-bold text-[var(--ptxt)] transition-colors cursor-pointer shrink-0"
           >
             <Menu className="w-4 h-4" />
+            <span className="hidden xl:inline">الأقسام</span>
           </button>
           {onBackToStudio && (
             <button
               type="button"
               onClick={() => {
                 triggerHaptic('light');
-                onBackToStudio();
+                void flushSaveCurrentProject().finally(() => {
+                  onBackToStudio();
+                });
               }}
-              aria-label={returnLabel || 'العودة إلى استوديو السلاسل'}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--pline)] bg-[var(--surface)] hover:border-[#00B050]/70 text-[11px] sm:text-xs font-bold text-[var(--ptxt)] transition-colors cursor-pointer shrink-0"
+              aria-label={returnLabel || 'العودة إلى البوابة الرئيسية'}
+              className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-[var(--pline)] bg-[var(--surface)] hover:border-[#00B050]/70 text-[11px] sm:text-xs font-bold text-[var(--ptxt)] transition-colors cursor-pointer shrink-0"
             >
               <ArrowRight className="w-3.5 h-3.5 text-[#00B050]" />
-              <span>{returnLabel || 'السلاسل'}</span>
+              <span>{returnLabel || 'البوابة'}</span>
             </button>
           )}
           <a
             href="#top"
             onClick={(e) => e.preventDefault()}
-            className="font-display text-sm sm:text-base lg:text-lg font-extrabold tracking-tight text-[var(--ptxt)] whitespace-nowrap shrink-0"
+            className="font-display text-sm sm:text-base font-extrabold tracking-tight text-[var(--ptxt)] whitespace-nowrap shrink-0"
           >
             استوديو كويز برو
           </a>
-          <span className="hidden sm:inline text-xs font-bold text-[#00B050] dark:text-[#6ee7b7] truncate whitespace-nowrap">
-            · {activeWorkspaceMeta.shortLabel}
+          <span className="hidden sm:inline text-xs font-bold text-[#00B050] dark:text-[#6ee7b7] truncate whitespace-nowrap max-w-[190px]">
+            · {activeGameMeta ? activeGameMeta.shortLabel : activeWorkspaceMeta.shortLabel}
           </span>
         </div>
 
         {/* Zone 2: Single-line navigation links (Desktop / Tablet) */}
-        <nav className="hidden md:flex items-center gap-3 lg:gap-5 text-xs lg:text-sm font-semibold text-[var(--pmuted)]">
+        <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-sm font-semibold text-[var(--pmuted)] overflow-x-auto">
           {navTabs.map((tab) => {
             const active = activeTab === tab.id;
             return (
@@ -1902,7 +1467,7 @@ export default function App({
                 onMouseEnter={() => preloadStudioTab(tab.id)}
                 onFocus={() => preloadStudioTab(tab.id)}
                 onClick={() => navigateToTab(tab.id)}
-                className={`relative py-5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`relative py-4 lg:py-5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active ? 'text-[var(--ptxt)] font-bold' : 'hover:text-[var(--ptxt)]'
                 }`}
               >
@@ -1938,11 +1503,11 @@ export default function App({
         </div>
       </header>
 
-      {/* Main Studio Workspace: Persistent Isolated Sidebar + Editor + Stage */}
-      <main className="flex-1 flex flex-col lg:grid lg:grid-cols-[256px_420px_1fr] min-h-0 overflow-hidden">
+      {/* Main Studio Workspace: Clean Single-Project Editor + Live Stage (Drawer on-demand) */}
+      <main className="flex-1 flex flex-col lg:grid lg:grid-cols-[440px_1fr] min-h-0 overflow-hidden">
         <WorkspaceSidebar
           activeWorkspaceType={activeWorkspaceType}
-          activeSlideType={project.slides[activeSlideIndex]?.slideType}
+          activeSlideType={project.primaryGameType ?? project.slides[activeSlideIndex]?.slideType}
           activeProjectId={project.id}
           projects={projectsList}
           mobileOpen={isWorkspaceDrawerOpen}
@@ -2078,70 +1643,12 @@ export default function App({
 
               <button
                 type="button"
-                onMouseEnter={() => void loadAiPresenterStudioModal()}
-                onFocus={() => void loadAiPresenterStudioModal()}
-                onClick={() => {
-                  triggerHaptic('medium');
-                  setIsAiPresenterOpen(true);
-                }}
-                title="الراوي الذكي – AI Presenter (فيديو بشري حقيقي)"
-                className={`flex items-center gap-1 h-7 px-1.5 sm:px-2 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
-                  project.template.aiPresenter?.enabled
-                    ? 'bg-[#00B050] border-[#00B050] text-white'
-                    : aiPresenterConfigured
-                      ? 'bg-[#00B050]/15 border-[#00B050]/55 text-[#00B050] dark:text-[#6ee7b7] hover:border-[#00B050]'
-                      : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--ptxt)] hover:border-[var(--gold)]'
-                }`}
-              >
-                <Video className="w-3.5 h-3.5 shrink-0" />
-                <span>الراوي AI</span>
-                {(aiPresenterConfigured || project.template.aiPresenter?.enabled) && (
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      project.template.aiPresenter?.enabled ? 'bg-white' : 'bg-[#00B050]'
-                    }`}
-                  />
-                )}
-              </button>
-
-              <button
-                type="button"
                 onClick={() => void handleCreateBlankProject()}
                 title="بدء مشروع جديد مستقل دون التأثير على المشروع الحالي"
                 className="flex items-center gap-1 h-7 px-1.5 sm:px-2 rounded-lg bg-[#00B050] hover:bg-[#00c85b] text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5 shrink-0" />
                 <span>جديد</span>
-              </button>
-
-              <button
-                type="button"
-                onMouseEnter={() => void loadBrandKitSwitcherModal()}
-                onFocus={() => void loadBrandKitSwitcherModal()}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setIsBrandKitModalOpen(true);
-                }}
-                title="هويات القنوات السريعة (ألوان + صوت + توقيت بضغطة)"
-                className="flex items-center gap-1 h-7 px-1.5 sm:px-2 rounded-lg bg-[var(--surface)] border border-[var(--pline)] hover:border-[var(--gold)] text-[11px] font-bold text-[var(--gold)] cursor-pointer whitespace-nowrap"
-              >
-                <Crown className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">الهوية</span>
-              </button>
-
-              <button
-                type="button"
-                onMouseEnter={() => void loadContentCalendarModal()}
-                onFocus={() => void loadContentCalendarModal()}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setIsCalendarOpen(true);
-                }}
-                title="تقويم النشر وجدولة الحلقات"
-                className="flex items-center gap-1 h-7 px-1.5 sm:px-2 rounded-lg bg-[var(--surface)] border border-[var(--pline)] hover:border-[#00B050] text-[11px] font-bold text-[var(--ptxt)] hover:text-[#00B050] cursor-pointer whitespace-nowrap"
-              >
-                <Calendar className="w-3.5 h-3.5 shrink-0 text-[#00B050]" />
-                <span className="hidden md:inline">التقويم</span>
               </button>
 
               <button
@@ -2159,33 +1666,6 @@ export default function App({
                 <span className="hidden sm:inline">المشاريع</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (cloudUser) {
-                    triggerHaptic('light');
-                    setIsProjectsOpen(true);
-                  } else {
-                    void handleCloudSignIn();
-                  }
-                }}
-                title={
-                  cloudUser
-                    ? `متصل بالحفظ السحابي: ${cloudUser.email || ''}`
-                    : 'ربط الإيميل (Firebase) لحفظ كل المشاريع والأسئلة'
-                }
-                className={`flex items-center gap-1 h-7 px-1.5 sm:px-2 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
-                  cloudUser
-                    ? 'bg-[#00B050]/12 border-[#00B050]/45 text-[#00B050] dark:text-[#6ee7b7]'
-                    : 'bg-[var(--surface)] border-[var(--pline)] text-[var(--gold)] hover:border-[var(--gold)]'
-                }`}
-              >
-                <Cloud className={`w-3.5 h-3.5 shrink-0 ${isCloudSyncing ? 'animate-pulse' : ''}`} />
-                <span className="hidden md:inline max-w-[84px] truncate">
-                  {cloudUser ? cloudUser.email?.split('@')[0] || 'سحابي' : 'ربط الإيميل'}
-                </span>
-              </button>
-
               <div className="relative" ref={toolsMenuRef}>
                 <button
                   type="button"
@@ -2193,7 +1673,7 @@ export default function App({
                     triggerHaptic('light');
                     setIsToolsMenuOpen((v) => !v);
                   }}
-                  title="الأدوات والمظهر والقفل"
+                  title="الأدوات والربط السحابي والراوي AI والمظهر"
                   className={`flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                     isToolsMenuOpen
                       ? 'bg-[#00B050]/15 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7]'
@@ -2202,10 +1682,33 @@ export default function App({
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                   <span>الأدوات</span>
+                  {(cloudUser || project.template.aiPresenter?.enabled) && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#00B050] shrink-0" />
+                  )}
                 </button>
 
                 {isToolsMenuOpen && (
-                  <div className="absolute left-0 top-9 z-40 w-56 p-1.5 rounded-xl bg-[var(--panel)] border border-[var(--pline)] shadow-xl flex flex-col gap-0.5">
+                  <div className="absolute left-0 top-9 z-40 w-60 p-1.5 rounded-xl bg-[var(--panel)] border border-[var(--pline)] shadow-xl flex flex-col gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        if (cloudUser) {
+                          setIsProjectsOpen(true);
+                        } else {
+                          void handleCloudSignIn();
+                        }
+                      }}
+                      className="flex items-center justify-between gap-2 w-full px-3 py-2 rounded-lg text-xs font-bold text-[var(--ptxt)] hover:bg-[var(--surface)] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Cloud className={`w-3.5 h-3.5 shrink-0 ${cloudUser ? 'text-[#00B050]' : 'text-[var(--gold)]'} ${isCloudSyncing ? 'animate-pulse' : ''}`} />
+                        <span className="truncate">
+                          {cloudUser ? `سحابي: ${cloudUser.email?.split('@')[0] || 'متصل'}` : 'ربط الإيميل والمزامنة'}
+                        </span>
+                      </span>
+                      {cloudUser && <span className="w-2 h-2 rounded-full bg-[#00B050] shrink-0" />}
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2218,8 +1721,8 @@ export default function App({
                         <Video className="w-3.5 h-3.5 text-[#00B050] shrink-0" />
                         <span>الراوي الذكي – AI Presenter</span>
                       </span>
-                      {project.template.aiPresenter?.enabled && (
-                        <span className="w-2 h-2 rounded-full bg-[#00B050]" />
+                      {(project.template.aiPresenter?.enabled || aiPresenterConfigured) && (
+                        <span className={`w-2 h-2 rounded-full ${project.template.aiPresenter?.enabled ? 'bg-[#00B050]' : 'bg-[var(--gold)]'}`} />
                       )}
                     </button>
                     <button
@@ -2392,18 +1895,20 @@ export default function App({
                 <PanelLoadingFallback
                   label={
                     activeTab === 'slides'
-                      ? 'جارٍ تحميل محرر الأسئلة...'
-                      : activeTab === 'ai'
-                        ? 'جارٍ تحميل مولد الذكاء...'
-                        : activeTab === 'avatar'
-                          ? 'جارٍ تحميل تحركات الأفاتار...'
-                          : activeTab === 'template'
-                            ? 'جارٍ تحميل القالب والتصميم...'
-                            : activeTab === 'audio'
-                              ? 'جارٍ تحميل الأصوات والتوقيت...'
-                              : activeTab === 'import'
-                                ? 'جارٍ تحميل الاستيراد السريع...'
-                                : 'جارٍ تحميل لوحة نشر يوتيوب...'
+                      ? 'جارٍ تحميل محرر المشاهد...'
+                      : activeTab === 'layers'
+                        ? 'جارٍ تحميل مدير الطبقات...'
+                        : activeTab === 'ai'
+                          ? 'جارٍ تحميل مولد الذكاء...'
+                          : activeTab === 'avatar'
+                            ? 'جارٍ تحميل تحركات الأفاتار...'
+                            : activeTab === 'template'
+                              ? 'جارٍ تحميل القالب والتصميم...'
+                              : activeTab === 'audio'
+                                ? 'جارٍ تحميل الأصوات والتوقيت...'
+                                : activeTab === 'import'
+                                  ? 'جارٍ تحميل الاستيراد السريع...'
+                                  : 'جارٍ تحميل لوحة نشر يوتيوب...'
                   }
                 />
               }
@@ -2432,6 +1937,22 @@ export default function App({
                   hasAiPresenter={Boolean(project.template.aiPresenter?.enabled)}
                   onOpenAiPresenterStudio={() => setIsAiPresenterOpen(true)}
                   onSavedToVault={() => setVaultRefreshTrigger((n) => n + 1)}
+                />
+              )}
+
+              {activeTab === 'layers' && (
+                <LayerManagerPanel
+                  projectName={project.name}
+                  slideIndex={activeSlideIndex}
+                  slide={project.slides[activeSlideIndex]}
+                  template={project.template}
+                  selectedLayerId={selectedLayerId}
+                  onSelectLayer={setSelectedLayerId}
+                  onUpdateTemplate={(nextTemplate, immediate = true) =>
+                    updateProject((prev) => ({ ...prev, template: nextTemplate }), immediate)
+                  }
+                  onUpdateSlide={handleUpdateSlide}
+                  onOpenTemplateTab={() => navigateToTab('template')}
                 />
               )}
 
@@ -2471,7 +1992,8 @@ export default function App({
                     enableAutoSync,
                     warningMessage,
                     themePreset,
-                    hookTemplatePatch
+                    hookTemplatePatch,
+                    timingPatch
                   ) => {
                     const targetIdx = mode === 'replace' ? 0 : project.slides.length;
                     updateProject((prev) => {
@@ -2492,9 +2014,11 @@ export default function App({
                         ...prev,
                         slides: updatedSlides,
                         template: nextTemplate,
-                        timing: enableAutoSync
-                          ? { ...prev.timing, autoSyncWithAudio: true }
-                          : prev.timing,
+                        timing: {
+                          ...prev.timing,
+                          ...(timingPatch ?? {}),
+                          ...(enableAutoSync ? { autoSyncWithAudio: true } : {}),
+                        },
                       };
                     }, true);
                     setAiNotice(warningMessage ?? null);
@@ -2699,6 +2223,8 @@ export default function App({
               onToggleAspectRatio={handleToggleAspectRatio}
               onCycleChannelTheme={handleCycleChannelTheme}
               onActiveSlideChange={setActiveSlideIndex}
+              selectedLayerId={selectedLayerId}
+              onSelectLayer={setSelectedLayerId}
               onUpdateTemplate={(nextTemplate) =>
                 updateProject((prev) => ({ ...prev, template: nextTemplate }))
               }
@@ -2710,16 +2236,15 @@ export default function App({
       {/* Native Phone Bottom Navigation Bar (< md / mobile) */}
       <nav
         aria-label="أقسام الاستوديو"
-        className={`md:hidden grid ${
+        className={`md:hidden ${
           studioUiMode === 'simple'
-            ? 'grid-cols-4'
-            : activeWorkspaceType === 'reminder'
-              ? 'grid-cols-6'
-              : 'grid-cols-7'
+            ? 'grid grid-cols-5'
+            : 'flex items-stretch overflow-x-auto [&>button]:flex-1 [&>button]:min-w-[46px]'
         } border-t border-[var(--pline)] bg-[var(--panel)] shrink-0 pb-[env(safe-area-inset-bottom)]`}
       >
         {[
-          { id: 'slides', label: 'المشاهد', icon: Layers, simple: true },
+          { id: 'slides', label: 'المشاهد', icon: LayoutGrid, simple: true },
+          { id: 'layers', label: 'الطبقات', icon: Layers, simple: true },
           { id: 'ai', label: 'ذكاء', icon: Sparkles, simple: true },
           ...(activeWorkspaceType !== 'reminder'
             ? [{ id: 'avatar', label: 'الأفاتار', icon: Bot }]

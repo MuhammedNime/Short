@@ -31,6 +31,7 @@ import {
   deleteProjectFromStore,
   listProjectsFromStore,
   loadProjectById,
+  loadProjectByIdReadOnly,
   saveProjectToStore,
 } from '../storage/projectStore';
 import {
@@ -237,7 +238,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
     setActionNotice('');
     try {
       await flushOutgoing();
-      const source = await loadProjectById(id);
+      const source = await loadProjectByIdReadOnly(id);
       if (!source) return;
       const cloned = deepCloneProject(source, {
         newId: createUniqueId('proj'),

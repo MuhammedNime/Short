@@ -8,6 +8,7 @@ import {
   getEndCardDuration,
   getIntroHookDuration,
   getSlidesContentDuration,
+  resolveSlideEngagementCta,
 } from '../types/quiz';
 
 function formatSrtTime(seconds: number): string {
@@ -76,8 +77,13 @@ export function buildProjectSubtitleCues(
     const slideEnd = sched.endTime;
 
     const qText = (slide.question || '').trim();
+    const secQ = template.showDualCaptions ? (slide.secondaryQuestion || '').trim() : '';
     if (qText) {
-      pushCue(qStart, Math.max(qStart + 0.5, opt0Start - 0.05), qText);
+      pushCue(
+        qStart,
+        Math.max(qStart + 0.5, opt0Start - 0.05),
+        secQ ? `${qText}\n${secQ}` : qText
+      );
     }
 
     const optCount =
@@ -131,11 +137,18 @@ export function buildProjectSubtitleCues(
       pushCue(opt0Start, Math.max(opt0Start + 0.5, thinkStart - 0.05), optionSummary);
     }
 
+    const engMeta = resolveSlideEngagementCta(slide, i, activeSlides.length, template);
+    const engStartAbs =
+      engMeta.active && sched.tEngagementStart !== undefined
+        ? base + sched.tEngagementStart
+        : undefined;
+    const revealEndBound = engStartAbs !== undefined ? engStartAbs - 0.05 : slideEnd - 0.05;
+
     const explanation = (slide.explanationText || '').trim();
     if (slide.commentBaitCliffhanger) {
       pushCue(
         revealStart,
-        Math.max(revealStart + 0.5, slideEnd - 0.05),
+        Math.max(revealStart + 0.5, revealEndBound),
         '❓ اكتب إجابتك في التعليقات 👇'
       );
     } else {
@@ -165,6 +178,7 @@ export function buildProjectSubtitleCues(
                           : (
                               slide.options[slide.slideType === 'clues' ? 3 : slide.correctIndex] || ''
                             ).trim();
+      const secExpl = template.showDualCaptions ? (slide.secondaryExplanation || '').trim() : '';
       const revealLines = [
         revealAns
           ? slide.slideType === 'opticalIllusion' || slide.slideType === 'fakeText'
@@ -172,12 +186,17 @@ export function buildProjectSubtitleCues(
             : `الإجابة الصحيحة: ${revealAns}`
           : '',
         explanation ? explanation : '',
+        secExpl ? secExpl : '',
       ]
         .filter(Boolean)
         .join('\n');
       if (revealLines) {
-        pushCue(revealStart, Math.max(revealStart + 0.5, slideEnd - 0.05), revealLines);
+        pushCue(revealStart, Math.max(revealStart + 0.5, revealEndBound), revealLines);
       }
+    }
+
+    if (engMeta.active && engStartAbs !== undefined) {
+      pushCue(engStartAbs, Math.max(engStartAbs + 0.5, slideEnd - 0.05), engMeta.text);
     }
   }
 

@@ -674,6 +674,7 @@ export interface SlideVoiceover {
   ];
   answer?: SlideAudioClip;
   explanation?: SlideAudioClip;
+  engagement?: SlideAudioClip;
 }
 
 export type BrandLogoAnimation = 'none' | 'pulse' | 'float' | 'glow' | 'spin';
@@ -695,6 +696,8 @@ export interface QuestionSlide {
   question: string;
   imageDataUrl?: string;
   imageName?: string;
+  revealImageDataUrl?: string; // optional visual reveal/proof illustration displayed when answer unlocks
+  revealImageName?: string;
   imageChallengeMode?: ImageChallengeMode;
   imageBlurStrength?: number; // 10..50
   imagePlacement?: QuestionImagePlacement;
@@ -740,6 +743,12 @@ export interface QuestionSlide {
   sceneCameraMotion?: SceneCameraMotion; // camera motion preset for stickmanScene slides
   voiceover?: SlideVoiceover;
   presenterCues?: PresenterActionCue[];
+  engagementCtaText?: string; // opt-in post-answer Like/Subscribe/Comment callout before next question
+  engagementCtaDuration?: number; // preferred duration (sec) when no custom audio clip is attached
+  spotDiffTarget?: { xPct: number; yPct: number; radiusPct?: number; label?: string }; // pinpoint reveal highlight for visual spot-diff images
+  cipherVisualMode?: 'tiles' | 'opticalGrid'; // classic tiles vs camouflaged optical letter grid
+  secondaryQuestion?: string; // optional translated/second-language caption line
+  secondaryExplanation?: string; // optional translated/second-language answer explanation line
 }
 
 export interface ReminderWordTiming {
@@ -764,6 +773,18 @@ export type AudioSettings = Record<AudioSlotId, AudioSlotConfig> & {
   ambient?: AmbientSoundConfig;
 };
 
+export type StudioLayerId =
+  | 'background'
+  | 'badge'
+  | 'question'
+  | 'slideMedia'
+  | 'options'
+  | 'timer'
+  | 'presenter'
+  | 'brand'
+  | 'captions'
+  | 'overlays';
+
 export interface TemplateSettings {
   aspectRatio: VideoAspectRatio;
 
@@ -778,6 +799,8 @@ export interface TemplateSettings {
 
   freeLayoutMode?: boolean;
   themeApplyMode?: ThemeApplyMode;
+  hiddenLayers?: Partial<Record<StudioLayerId, boolean>>;
+  lockedLayers?: Partial<Record<StudioLayerId, boolean>>;
 
   showBadge: boolean;
   badgeX?: number; // percentage 10..90
@@ -996,9 +1019,14 @@ export interface TemplateSettings {
   wideLayoutMode?: WideLayoutMode;
   midRollEveryN?: number;
   midRollPromptText?: string;
+  midEngagementEveryN?: number; // 0 = off, 1 = after every slide except last, N = every N slides
+  midEngagementText?: string;
+  midEngagementAudio?: SlideAudioClip;
   showEndQrCode?: boolean;
   endQrUrl?: string;
   endQrLabel?: string;
+  showDualCaptions?: boolean; // draw secondary translated subtitle line beneath primary dynamic captions
+  autoLevelAudio?: boolean; // automatically normalize speech/TTS loudness across clips during export
 }
 
 export type DynamicCaptionStyle = 'pillKaraoke' | 'boldYellow' | 'cleanGlass' | 'viralPop';
@@ -1337,6 +1365,7 @@ export interface QuizProject {
   id: string;
   name: string;
   workspaceType?: ProjectWorkspaceType;
+  primaryGameType?: SlideType;
   schemaVersion?: number;
   preferredAiVoice?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
   slides: QuestionSlide[];
@@ -4548,6 +4577,8 @@ export const DEFAULT_TEMPLATE: TemplateSettings = {
   presenterEnabled: false,
   presenterStyle: 'stylized3d',
   presenterPlacement: 'cornerBottomRight',
+  midEngagementEveryN: 0,
+  midEngagementText: 'لو حلّيت السؤال صح 👍 حط لايك واشترك! 🔔',
   presenterScale: 100,
   presenterX: 84,
   presenterY: 79,
@@ -4607,6 +4638,8 @@ export const DEFAULT_TEMPLATE: TemplateSettings = {
   showEndQrCode: false,
   endQrUrl: '',
   endQrLabel: 'امسح للمتابعة والتحدي',
+  showDualCaptions: false,
+  autoLevelAudio: true,
 };
 
 export const DEFAULT_TIMING: TimingSettings = {
@@ -5357,13 +5390,24 @@ export function createWorkspaceProject(
     }
   }
 
+  const starterSlide = createStarterSlideForWorkspace(
+    workspaceType,
+    1,
+    blankSlide,
+    overrideSlideType
+  );
+
   return {
     id: createUniqueId('proj'),
     name: defaultName,
     workspaceType,
+    primaryGameType:
+      workspaceType === 'viralTrends'
+        ? overrideSlideType ?? starterSlide.slideType
+        : undefined,
     schemaVersion: 9,
     preferredAiVoice,
-    slides: [createStarterSlideForWorkspace(workspaceType, 1, blankSlide, overrideSlideType)],
+    slides: [starterSlide],
     template: {
       ...template,
       prizeLadderAmounts: [...(template.prizeLadderAmounts ?? DEFAULT_PRIZE_LADDER)],
@@ -5392,6 +5436,8 @@ export interface SlideSchedule {
   tTimerExitStart: number;
   tSuspenseStart: number;
   tRevealStart: number;
+  tEngagementStart?: number;
+  engagementDuration?: number;
 }
 
 export const END_CARD_DURATION = 2.0;
@@ -5440,18 +5486,86 @@ export function getActiveExportSlides(slides: QuestionSlide[]): QuestionSlide[] 
   return slides.filter((s) => !s?.disabled);
 }
 
+export const DEFAULT_ENGAGEMENT_CTA_TEXT = 'لو حلّيت السؤال صح 👍 حط لايك واشترك! 🔔';
+
+export interface ResolvedEngagementCta {
+  active: boolean;
+  text: string;
+  audioClip?: SlideAudioClip;
+  durationSec: number;
+  source: 'slide' | 'template' | 'none';
+}
+
+export function resolveSlideEngagementCta(
+  slide: QuestionSlide | undefined,
+  slideIndex: number,
+  totalSlides: number,
+  template?: Pick<
+    TemplateSettings,
+    'midEngagementEveryN' | 'midEngagementText' | 'midEngagementAudio'
+  >
+): ResolvedEngagementCta {
+  const slideText = (slide?.engagementCtaText || '').trim();
+  const slideClip = slide?.voiceover?.engagement?.dataUrl
+    ? slide.voiceover.engagement
+    : undefined;
+
+  if (slideText || slideClip) {
+    const customDur = Number(slide?.engagementCtaDuration);
+    return {
+      active: true,
+      text: slideText || (template?.midEngagementText || '').trim() || DEFAULT_ENGAGEMENT_CTA_TEXT,
+      audioClip: slideClip,
+      durationSec: Number.isFinite(customDur) && customDur >= 1.2 ? Math.min(12, customDur) : 2.4,
+      source: 'slide',
+    };
+  }
+
+  const interval = Math.max(0, Math.round(template?.midEngagementEveryN ?? 0));
+  const hasNextSlide = totalSlides > 1 && slideIndex < totalSlides - 1;
+  if (interval >= 1 && hasNextSlide && (slideIndex + 1) % interval === 0) {
+    const tplClip = template?.midEngagementAudio?.dataUrl ? template.midEngagementAudio : undefined;
+    const tplText = (template?.midEngagementText || '').trim() || DEFAULT_ENGAGEMENT_CTA_TEXT;
+    return {
+      active: true,
+      text: tplText,
+      audioClip: tplClip,
+      durationSec: 2.4,
+      source: 'template',
+    };
+  }
+
+  return {
+    active: false,
+    text: '',
+    durationSec: 0,
+    source: 'none',
+  };
+}
+
 export function computeSlideSchedule(
   slide: QuestionSlide,
   slideIndex: number,
   startTime: number,
   timing: TimingSettings,
   audio: AudioSettings,
-  template?: Pick<TemplateSettings, 'optionsAppearMode'>
+  template?: Pick<
+    TemplateSettings,
+    'optionsAppearMode' | 'midEngagementEveryN' | 'midEngagementText' | 'midEngagementAudio'
+  >,
+  totalSlides = 1
 ): SlideSchedule {
   const auto = timing?.autoSyncWithAudio ?? true;
   const gap = Math.max(0, timing?.audioEndGap ?? 0.15);
   const voiceRate = getVoiceSpeedRate(timing);
   const scaleVoiceDur = (dur?: number) => (dur && dur > 0 ? dur / voiceRate : 0);
+  const engagement = resolveSlideEngagementCta(slide, slideIndex, totalSlides, template);
+  const engAudioScaled = scaleVoiceDur(engagement.audioClip?.duration ?? 0);
+  const engDur = engagement.active
+    ? auto && engAudioScaled > 0
+      ? Math.max(1.6, engAudioScaled + gap)
+      : Math.max(1.6, engagement.durationSec)
+    : 0;
 
   if (isNarrativeSlideType(slide?.slideType)) {
     const tQuestionStart = Math.max(0, timing?.introHold ?? 0);
@@ -5482,7 +5596,8 @@ export function computeSlideSchedule(
       const tailSec = slideExpDur > 0 ? slideExpDur + gap + 0.25 : 0.5;
       const measuredDur = Math.max(3.2, cursor - tQuestionStart + tailSec);
       const contentDur = auto ? measuredDur : Math.max(3.2, preferredSec);
-      const totalDur = tQuestionStart + contentDur;
+      const baseDur = tQuestionStart + contentDur;
+      const totalDur = baseDur + engDur;
       return {
         slideIndex,
         startTime,
@@ -5491,10 +5606,13 @@ export function computeSlideSchedule(
         thinkingDuration: 0,
         tQuestionStart,
         tOptionStarts: lineStarts,
-        tThinkingStart: totalDur,
-        tTimerExitStart: totalDur,
-        tSuspenseStart: totalDur,
-        tRevealStart: totalDur,
+        tThinkingStart: baseDur,
+        tTimerExitStart: baseDur,
+        tSuspenseStart: baseDur,
+        tRevealStart: baseDur,
+        ...(engagement.active
+          ? { tEngagementStart: baseDur, engagementDuration: engDur }
+          : {}),
       };
     }
 
@@ -5508,7 +5626,8 @@ export function computeSlideSchedule(
       tQuestionStart + stepSpan * 2.05,
       tQuestionStart + stepSpan * 2.95,
     ];
-    const totalDur = tQuestionStart + contentDur;
+    const baseDur = tQuestionStart + contentDur;
+    const totalDur = baseDur + engDur;
     return {
       slideIndex,
       startTime,
@@ -5517,10 +5636,13 @@ export function computeSlideSchedule(
       thinkingDuration: 0,
       tQuestionStart,
       tOptionStarts: tOpts,
-      tThinkingStart: totalDur,
-      tTimerExitStart: totalDur,
-      tSuspenseStart: totalDur,
-      tRevealStart: totalDur,
+      tThinkingStart: baseDur,
+      tTimerExitStart: baseDur,
+      tSuspenseStart: baseDur,
+      tRevealStart: baseDur,
+      ...(engagement.active
+        ? { tEngagementStart: baseDur, engagementDuration: engDur }
+        : {}),
     };
   }
 
@@ -5647,7 +5769,8 @@ export function computeSlideSchedule(
       ? Math.max(baseRevealHold, combinedRevealAudioDur + gap)
       : baseRevealHold;
 
-  const duration = tRevealStart + revealHold;
+  const baseDuration = tRevealStart + revealHold;
+  const duration = baseDuration + engDur;
 
   return {
     slideIndex,
@@ -5661,6 +5784,9 @@ export function computeSlideSchedule(
     tTimerExitStart,
     tSuspenseStart,
     tRevealStart,
+    ...(engagement.active
+      ? { tEngagementStart: baseDuration, engagementDuration: engDur }
+      : {}),
   };
 }
 
@@ -5691,7 +5817,7 @@ export function computeProjectTimeline(
   let cursor = getIntroHookDuration(template, timing);
   const gap = Math.max(0, timing?.transitionGap ?? 0.35);
   for (let i = 0; i < slides.length; i++) {
-    const sched = computeSlideSchedule(slides[i], i, cursor, timing, audio, template);
+    const sched = computeSlideSchedule(slides[i], i, cursor, timing, audio, template, slides.length);
     schedules.push(sched);
     cursor = sched.endTime + (i < slides.length - 1 ? gap : 0);
   }

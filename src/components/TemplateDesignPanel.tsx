@@ -307,6 +307,7 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const hookAudioInputRef = useRef<HTMLInputElement | null>(null);
   const endAudioInputRef = useRef<HTMLInputElement | null>(null);
+  const midEngagementAudioInputRef = useRef<HTMLInputElement | null>(null);
   const presenterPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const clawatarVrmInputRef = useRef<HTMLInputElement | null>(null);
   const styleJsonInputRef = useRef<HTMLInputElement | null>(null);
@@ -336,6 +337,8 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
   const [aiHooksError, setAiHooksError] = useState('');
   const [isEndVoicing, setIsEndVoicing] = useState(false);
   const [endAudioError, setEndAudioError] = useState('');
+  const [isMidEngVoicing, setIsMidEngVoicing] = useState(false);
+  const [midEngAudioError, setMidEngAudioError] = useState('');
   const [brandKits, setBrandKits] = useState<ChannelBrandKit[]>(() => loadBrandKits());
   const [brandKitNameInput, setBrandKitNameInput] = useState('');
   const [boundBrandKitId, setBoundBrandKitId] = useState<string | null>(() =>
@@ -1052,6 +1055,53 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
     }
   };
 
+  const handleUploadMidEngagementAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMidEngAudioError('');
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const duration = await soundEngine.getAudioDuration(dataUrl);
+      patch({
+        midEngagementEveryN:
+          (template.midEngagementEveryN ?? 0) >= 1 ? template.midEngagementEveryN : 2,
+        midEngagementAudio: {
+          fileName: file.name,
+          dataUrl,
+          duration: duration > 0 ? duration : 2.0,
+        },
+      });
+    } catch {
+      setMidEngAudioError('تعذر قراءة ملف صوت التفاعل.');
+    }
+  };
+
+  const handleGenerateMidEngagementAiVoice = async () => {
+    const baseText =
+      (template.midEngagementText || '').trim() ||
+      'لو حلّيت السؤال صح، حط لايك واشترك في القناة! 🔔';
+    try {
+      soundEngine.getContext();
+    } catch {
+      // ignore
+    }
+    setMidEngAudioError('');
+    setIsMidEngVoicing(true);
+    try {
+      const clip = await generateSingleTtsClip(baseText, aiVoiceName, 'mid-engagement-voice.wav');
+      patch({
+        midEngagementEveryN:
+          (template.midEngagementEveryN ?? 0) >= 1 ? template.midEngagementEveryN : 2,
+        midEngagementAudio: clip,
+      });
+    } catch (err) {
+      setMidEngAudioError(err instanceof Error ? err.message : 'تعذر توليد صوت التفاعل.');
+    } finally {
+      setIsMidEngVoicing(false);
+    }
+  };
+
   const handleUploadPresenterPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1131,7 +1181,7 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
                 </span>
               ) : (
                 <span className="text-[var(--pmuted)] truncate">
-                  كل تعديل يُحفظ ويثبت فوراً
+                  نطاق القالب العام للمشروع (والطبقات من تبويب «الطبقات»)
                 </span>
               )}
             </div>
@@ -4655,6 +4705,151 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
             </>
           )}
           </div>
+
+          {/* Recurring Post-Answer Engagement CTA (Between Questions) */}
+          <div className="flex flex-col gap-2 p-3 rounded-xl bg-[var(--surface)] border border-[#00B050]/35">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-bold text-[var(--ptxt)]">
+                تذكير التفاعل تلقائياً بين الأسئلة (لايك 👍 · اشتراك 🔔 · تعليق 💬)
+              </span>
+              <span className="text-[10.5px] text-[var(--pmuted)]">
+                سجّل أو ولّد جملة تفاعل واحدة لتُضاف تلقائياً بعد كشف الإجابة وقبل السؤال التالي بالتكرار الذي تختاره
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { val: 0, label: 'إيقاف' },
+                { val: 1, label: 'بعد كل سؤال' },
+                { val: 2, label: 'كل سؤالين' },
+                { val: 3, label: 'كل 3 أسئلة' },
+                { val: 5, label: 'كل 5 أسئلة' },
+              ].map((opt) => {
+                const active = (template.midEngagementEveryN ?? 0) === opt.val;
+                return (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('selection');
+                      patch({ midEngagementEveryN: opt.val });
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-[#00B050]/20 border-[#00B050] text-[#00B050] dark:text-[#6ee7b7]'
+                        : 'bg-[var(--panel)] border-[var(--pline)] text-[var(--pmuted)] hover:text-[var(--ptxt)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {(template.midEngagementEveryN ?? 0) >= 1 && (
+              <>
+                <input
+                  type="text"
+                  value={
+                    template.midEngagementText ?? 'لو حلّيت السؤال صح 👍 حط لايك واشترك! 🔔'
+                  }
+                  onChange={(e) => patch({ midEngagementText: e.target.value })}
+                  placeholder="لو حلّيت السؤال صح 👍 حط لايك واشترك! 🔔"
+                  className="w-full px-3 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)] text-xs text-[var(--ptxt)] focus:border-[#00B050] focus:outline-none"
+                />
+
+                <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-[var(--panel)] border border-[var(--pline)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[var(--ptxt)]">
+                      صوت التفاعل المتكرر بين الأسئلة
+                    </span>
+                    {template.midEngagementAudio?.duration ? (
+                      <span className="text-[10px] font-mono-nums text-[#00B050] dark:text-[#6ee7b7]">
+                        {template.midEngagementAudio.fileName} (
+                        {template.midEngagementAudio.duration.toFixed(1)}ث)
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-[var(--pmuted)]">
+                        بدون صوت (نغمة جرس فقط)
+                      </span>
+                    )}
+                  </div>
+
+                  <input
+                    ref={midEngagementAudioInputRef}
+                    type="file"
+                    accept="audio/*"
+                    onChange={(e) => void handleUploadMidEngagementAudio(e)}
+                    className="hidden"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isMidEngVoicing}
+                      onClick={() => void handleGenerateMidEngagementAiVoice()}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#00B050] hover:bg-[#00c85b] disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      {isMidEngVoicing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isMidEngVoicing ? 'جارٍ التوليد...' : 'توليد صوت التفاعل'}</span>
+                    </button>
+
+                    <MicRecordButton
+                      compact
+                      fileNameBase="mid-engagement-voice"
+                      onError={(msg) => setMidEngAudioError(msg)}
+                      onRecorded={(clip) => {
+                        setMidEngAudioError('');
+                        patch({ midEngagementAudio: clip });
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => midEngagementAudioInputRef.current?.click()}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] hover:border-[var(--gold)] border border-[var(--pline)] text-[11px] font-semibold text-[var(--ptxt)] cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>رفع صوت</span>
+                    </button>
+
+                    {template.midEngagementAudio?.dataUrl && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (template.midEngagementAudio) {
+                              void soundEngine.playClip(template.midEngagementAudio, 1);
+                            }
+                          }}
+                          title="تشغيل صوت التفاعل"
+                          className="p-1.5 rounded-lg bg-[var(--surface)] hover:border-[#00B050] border border-[var(--pline)] text-[#00B050] cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patch({ midEngagementAudio: undefined })}
+                          title="حذف صوت التفاعل"
+                          className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {midEngAudioError && (
+                    <p className="text-[11px] text-rose-400">{midEngAudioError}</p>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
           </div>
         )}
       </section>
@@ -5570,6 +5765,26 @@ export const TemplateDesignPanel: React.FC<TemplateDesignPanelProps> = ({
                   step={1}
                   value={template.dynamicCaptionY ?? 85}
                   onChange={(e) => patch({ dynamicCaptionY: parseInt(e.target.value, 10) }, false)}
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--pline)]/50 cursor-pointer">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] font-bold text-[var(--ptxt)]">
+                    عرض سطر الترجمة الثنائية أسفل الكابشن (Dual Captions 🌐)
+                  </span>
+                  <span className="text-[10px] text-[var(--pmuted)]">
+                    يُظهر الترجمة الثانية المكتوبة في الشريحة داخل الفيديو وملفات SRT/VTT معاً
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(template.showDualCaptions)}
+                  onChange={(e) => {
+                    triggerHaptic('selection');
+                    patch({ showDualCaptions: e.target.checked });
+                  }}
+                  className="w-4 h-4 accent-[#00B050] rounded cursor-pointer shrink-0"
                 />
               </label>
             </div>

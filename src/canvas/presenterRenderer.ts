@@ -353,6 +353,9 @@ export async function preloadPresenterAssets(
   if (template.endCardAudio?.dataUrl) {
     tasks.push(preloadSpeechEnvelope(template.endCardAudio.dataUrl));
   }
+  if (template.midEngagementAudio?.dataUrl) {
+    tasks.push(preloadSpeechEnvelope(template.midEngagementAudio.dataUrl));
+  }
   if (slides && slides.length > 0) {
     for (const s of slides) {
       if (s.voiceover?.question?.dataUrl) {
@@ -360,6 +363,9 @@ export async function preloadPresenterAssets(
       }
       if (s.voiceover?.answer?.dataUrl) {
         tasks.push(preloadSpeechEnvelope(s.voiceover.answer.dataUrl));
+      }
+      if (s.voiceover?.engagement?.dataUrl) {
+        tasks.push(preloadSpeechEnvelope(s.voiceover.engagement.dataUrl));
       }
       s.voiceover?.options?.forEach((o) => {
         if (o?.dataUrl) {
@@ -654,18 +660,31 @@ export function computePresenterChoreography(
     eyebrowLift = 0.62;
     defaultBubbleText = '⏳';
   } else if (phase === 'reveal') {
-    const drv = resolveVoiceDriver(
-      slide?.voiceover?.answer?.dataUrl,
-      phaseElapsed,
-      phaseElapsed,
-      allowFallbackSpeech
-    );
-    isSpeaking = drv.isSpeaking;
-    speechEnergy = drv.speechEnergy;
-    gazeX = 0;
-    gazeY = -0.04;
-    eyebrowLift = 0.74;
-    defaultBubbleText = '✓';
+    if (schedule?.tEngagementStart !== undefined && localTime >= schedule.tEngagementStart) {
+      const engElapsed = Math.max(0, localTime - schedule.tEngagementStart);
+      const engAudioUrl =
+        slide?.voiceover?.engagement?.dataUrl || template.midEngagementAudio?.dataUrl;
+      const drv = resolveVoiceDriver(engAudioUrl, engElapsed, engElapsed, allowFallbackSpeech);
+      isSpeaking = drv.isSpeaking;
+      speechEnergy = drv.speechEnergy;
+      gazeX = 0;
+      gazeY = 0.04;
+      eyebrowLift = 0.62;
+      defaultBubbleText = '👍🔔';
+    } else {
+      const drv = resolveVoiceDriver(
+        slide?.voiceover?.answer?.dataUrl,
+        phaseElapsed,
+        phaseElapsed,
+        allowFallbackSpeech
+      );
+      isSpeaking = drv.isSpeaking;
+      speechEnergy = drv.speechEnergy;
+      gazeX = 0;
+      gazeY = -0.04;
+      eyebrowLift = 0.74;
+      defaultBubbleText = '✓';
+    }
   }
 
   let autoPose = resolveDefaultPhasePose(phase);
